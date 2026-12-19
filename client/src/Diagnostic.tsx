@@ -1,0 +1,578 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Eye } from "lucide-react";
+import { useEffect, useState } from "react";
+import { api, type ApiResponse } from "./api";
+import {
+Badge,
+ErrorState,
+Loading,
+NavHeader,
+Switch,
+ProgressBar,
+PronunciationRow,
+todayLocal,
+} from "./shared";
+
+type DiagData = ApiResponse<typeof api, "getDiagnostic">;
+type DiagItem = DiagData["items"][number];
+type Answer = { wordId: number; rating: "会" | "眼熟" | "不会"; correct: boolean | null };
+type SubmitResult = ApiResponse<typeof api, "submitDiagnostic">;
+
+export function Diagnostic({
+  onExit,
+  onStartLearning,
+}: {
+  onExit: () => void;
+  onStartLearning: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const data = useQuery({
+    queryKey: ["diagnostic"],
+    queryFn: () => api.getDiagnostic({}),
+    staleTime: Infinity,
+  });
+  const [phase, setPhase] = useState<"intro" | "words" | "chunks" | "result">("intro");
+  const [answers, setAnswers] = useState<Map<number, Answer>>(new Map());
+  const [index, setIndex] = useState(0);
+  const [pendingRating, setPendingRating] = useState<Answer["rating"] | null>(null);
+  const [markKnown, setMarkKnown] = useState(true);
+  const [result, setResult] = useState<SubmitResult | null>(null);
+  const [notice, setNotice] = useState("");
+  const [chunkIndex, setChunkIndex] = useState(0);
+  const [chunkRevealed, setChunkRevealed] = useState(false);
+  const [chunkScore, setChunkScore] = useState<{ can: number; total: number }>({
+    can: 0,
+    total: 0,
+  });
+  const [chunkAnswers, setChunkAnswers] = useState<
+    { chunkId: string; can: boolean }[]
+  >([]);
+  const [chunkResult, setChunkResult] = useState<ApiResponse<
+    typeof api,
+    "submitChunkDiagnostic"
+  > | null>(null);
+
+  useEffect(() => {
+    if (data.data && answers.size === 0 && data.data.savedAnswers.length > 0) {
+      const map = new Map<number, Answer>();
+      for (const a of data.data.savedAnswers) {
+        map.set(a.wordId, {
+          wordId: a.wordId,
+          rating: a.rating as Answer["rating"],
+          correct: a.correct,
+        });
+      }
+      setAnswers(map);
+      const firstUnanswered = data.data.items.findIndex((item) => !map.has(item.wordId));
+      setIndex(firstUnanswered === -1 ? data.data.items.length - 1 : firstUnanswered);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data.data]);
+
+  const saveProgress = useMutation({
+    mutationFn: (list: Answer[]) =>
+      api.saveDiagnosticProgress({
+        answers: list.map((a) => ({ wordId: a.wordId, rating: a.rating, correct: a.correct })),
+      }),
+    onError: () => setNotice("进度保存失败，继续作答即可，提交时会一并上传。"),
+  });
+
+  const submit = useMutation({
+    mutationFn: () =>
+      api.submitDiagnostic({
+        answers: [...answers.values()].map((a) => ({
+          wordId: a.wordId,
+          rating: a.rating,
+          correct: a.correct === true,
+        })),
+        markKnown,
+        localDate: todayLocal(),
+      }),
+    onSuccess: (r) => {
+      setResult(r);
+      setPhase("result");
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+      queryClient.invalidateQueries({ queryKey: ["diagnostic"] });
+    },
+    onError: (e) => setNotice(`提交失败：${e.message}`),
+  });
+
+  const applyStart = useMutation({
+    mutationFn: (cefr: string) =>
+      api.updateSettings({ startCefr: cefr as "A1" | "A2" | "B1" | "B2" | "C1" | "C2" }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+      onStartLearning();
+    },
+    onError: (e) => setNotice(`设置失败：${e.message}`),
+  });
+
+  const submitChunks = useMutation({
+    mutationFn: (list: { chunkId: string; can: boolean }[]) =>
+      api.submitChunkDiagnostic({ answers: list, localDate: todayLocal() }),
+    onSuccess: (r) => {
+      setChunkResult(r);
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+      queryClient.invalidateQueries({ queryKey: ["diagnostic"] });
+      queryClient.invalidateQueries({ queryKey: ["library"] });
+    },
+    onError: (e) => setNotice(`词块自检保存失败：${e.message}`),
+  });
+  const applyChunkDaily = useMutation({
+    mutationFn: (chunkDaily: number) => api.updateSettings({ chunkDaily }),
+    onSuccess: (data) => {
+      setNotice(`每日词块已设为 ${data.settings.chunkDaily} 条，下一组词块练习生效。`);
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+    },
+    onError: (e) => setNotice(`设置失败：${e.message}`),
+  });
+
+  const header = (
+    <NavHeader
+      title="入口诊断"
+      backLabel="退出诊断"
+      onBack={onExit}
+      right={
+        phase === "words" && data.data
+          ? `${answers.size} / ${data.data.items.length}`
+          : undefined
+      }
+    />
+  );
+
+  if (data.isPending) {
+    return (
+      <div className="mx-auto w-full max-w-[720px] px-4 sm:px-6 lg:max-w-[840px] lg:px-8">
+        {header}
+        <Loading text="正在准备诊断题…" />
+      </div>
+    );
+  }
+  if (data.error) {
+    return (
+      <div className="mx-auto w-full max-w-[720px] px-4 sm:px-6 lg:max-w-[840px] lg:px-8">
+        {header}
+        <ErrorState message={data.error.message} onRetry={() => data.refetch()} />
+      </div>
+    );
+  }
+
+  const items = data.data.items;
+  const current: DiagItem | undefined = items[index];
+  const allAnswered = answers.size >= items.length;
+
+  const recordAnswer = (answer: Answer) => {
+    const next = new Map(answers);
+    next.set(answer.wordId, answer);
+    setAnswers(next);
+    setPendingRating(null);
+    saveProgress.mutate([...next.values()]);
+    const nextIndex = items.findIndex((item, i) => i > index && !next.has(item.wordId));
+    if (nextIndex !== -1) setIndex(nextIndex);
+    else {
+      const firstGap = items.findIndex((item) => !next.has(item.wordId));
+      if (firstGap !== -1) setIndex(firstGap);
+    }
+  };
+
+  if (phase === "intro") {
+    return (
+      <div className="mx-auto w-full max-w-[720px] px-4 sm:px-6 lg:max-w-[840px] lg:px-8 pb-10 md:pb-12">
+        {header}
+        <div className="rounded-[20px] bg-[var(--surface)] p-5 md:p-8">
+          <p className="text-lg font-semibold">先测出你的起步层，再开始学</p>
+          <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+            180 个词，A1–C2 每层抽 30 个，顺序已打散。看到词先凭直觉选「会 / 眼熟 / 不会」，再对照释义判断自己说对没有。
+            提交时按结果落库：会且答对进熟词本待确认（记得，30 天后抽查），眼熟进生词本（模糊，3–5 天），不会进生词本（忘了，1–3 天）；
+            已评分过的词不覆盖。约 10–15 分钟，可以中断，下次继续。
+          </p>
+          <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+            结果会算出每层正确率、估算已识词量，并建议新词队列的起始层——避免从太简单的词重背，也避免一上来就啃 C1。
+          </p>
+          {data.data.lastChunkCheck && (
+            <p className="mt-3 rounded-[14px] bg-[var(--fill)] p-3.5 text-sm text-[var(--dim)]">
+              上次词块自检（{data.data.lastChunkCheck.takenLocalDate}）：能造句{" "}
+              {data.data.lastChunkCheck.can} / {data.data.lastChunkCheck.total}，
+              建议每日词块 {data.data.lastChunkCheck.suggestedChunkDaily} 条。
+            </p>
+          )}
+          {answers.size > 0 && !allAnswered && (
+            <p className="mt-3 rounded-[14px] bg-[var(--amber-soft)] p-3.5 text-sm text-[var(--amber)]">
+              上次已答 {answers.size} / {items.length}，可以接着做。
+            </p>
+          )}
+          <div className="mt-5 flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={() => setPhase("words")}
+              className="rounded-[14px] bg-[var(--accent)] py-3 font-semibold text-[var(--on-accent)]"
+            >
+              {answers.size > 0 ? "继续单词诊断" : "开始单词诊断（180 词）"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setChunkIndex(0);
+                setChunkScore({ can: 0, total: 0 });
+                setChunkAnswers([]);
+                setChunkResult(null);
+                setChunkRevealed(false);
+                setPhase("chunks");
+              }}
+              className="rounded-[14px] bg-[var(--fill)] py-3 font-semibold"
+            >
+              词块 pattern 自检（30 条）
+            </button>
+            {answers.size > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAnswers(new Map());
+                  setIndex(0);
+                  saveProgress.mutate([]);
+                }}
+                className="py-1 text-sm text-[var(--danger)]"
+              >
+                清空已答，重新开始
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (phase === "chunks") {
+    const chunkItems = data.data.chunkItems;
+    const item = chunkItems[chunkIndex];
+    return (
+      <div className="mx-auto w-full max-w-[720px] px-4 sm:px-6 lg:max-w-[840px] lg:px-8 pb-10 md:pb-12">
+        {header}
+        <ProgressBar value={chunkScore.total} total={chunkItems.length} />
+        {!item ? (
+          <div className="mt-4 rounded-[20px] bg-[var(--surface)] p-6 text-center">
+            <p className="text-lg font-semibold">词块自检完成</p>
+            <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+              30 条里能套 pattern 造句 {chunkScore.can} 条
+              {chunkScore.can < 15
+                ? "——词块值得每天练一组，表达脚手架先搭起来。"
+                : "——表达脚手架不错，继续用每日词块保持手感。"}
+              {submitChunks.isPending && " 正在保存结果…"}
+              {chunkResult &&
+                ` 结果已保存：建议每日词块 ${chunkResult.suggestedChunkDaily} 条（当前设置 ${chunkResult.currentChunkDaily} 条）${
+                  chunkResult.markedNew > 0
+                    ? `；还不能造句的 ${chunkResult.markedNew} 条已进生词本（模糊，3–5 天后抽查），会优先排进词块队列`
+                    : ""
+                }。`}
+            </p>
+            {notice && (
+              <p role="alert" className="mt-3 rounded-[14px] bg-[var(--danger-soft)] p-3 text-sm text-[var(--danger)]">
+                {notice}
+              </p>
+            )}
+            <div className="mt-5 flex flex-wrap justify-center gap-2">
+              {chunkResult &&
+                chunkResult.suggestedChunkDaily !== chunkResult.currentChunkDaily && (
+                  <button
+                    type="button"
+                    disabled={applyChunkDaily.isPending}
+                    onClick={() =>
+                      applyChunkDaily.mutate(chunkResult.suggestedChunkDaily)
+                    }
+                    className="min-h-12 rounded-[14px] bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--on-accent)] disabled:opacity-50"
+                  >
+                    把每日词块设为建议值 {chunkResult.suggestedChunkDaily} 条
+                  </button>
+                )}
+              <button
+                type="button"
+                onClick={() => setPhase("intro")}
+                className="min-h-12 rounded-[14px] bg-[var(--fill)] px-5 py-2.5 font-semibold"
+              >
+                回到诊断首页
+              </button>
+            </div>
+          </div>
+        ) : (
+          <article className="mt-4 rounded-[20px] bg-[var(--surface)] p-5 md:p-8">
+            <div className="flex items-center gap-1.5">
+              <Badge>{item.category}</Badge>
+              <span className="ml-auto text-sm text-[var(--dim)]">
+                {chunkIndex + 1} / {chunkItems.length}
+              </span>
+            </div>
+            <h1 className="headword mt-3 text-3xl font-bold md:text-4xl">{item.chunk}</h1>
+            <div className="mt-3 rounded-2xl bg-[var(--amber-soft)] p-4">
+              <p className="text-xs font-semibold tracking-wide text-[var(--amber)]">句型 PATTERN</p>
+              <p className="headword mt-0.5 text-[17px] font-semibold">{item.pattern}</p>
+            </div>
+            {!chunkRevealed ? (
+              <>
+                <p className="mt-4 text-sm text-[var(--dim)]">
+                  先在心里用这个句型造一个句子，再对照。
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setChunkRevealed(true)}
+                  className="mt-3 inline-flex items-center gap-2 rounded-[14px] bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--on-accent)]"
+                >
+                  <Eye size={17} /> 显示释义与例句
+                </button>
+              </>
+            ) : (
+              <>
+                <p className="mt-4 text-[16px] font-medium">{item.meaningsZh}</p>
+                <p className="headword mt-2 text-[15px]">{item.example1En}</p>
+                <p className="text-sm text-[var(--dim)]">{item.example1Zh}</p>
+                <div className="mt-5 grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const list = [...chunkAnswers, { chunkId: item.chunkId, can: true }];
+                      setChunkAnswers(list);
+                      setChunkScore((s) => ({ can: s.can + 1, total: s.total + 1 }));
+                      setChunkIndex((i) => i + 1);
+                      setChunkRevealed(false);
+                      if (list.length >= chunkItems.length) submitChunks.mutate(list);
+                    }}
+                    className="rounded-[14px] bg-[var(--accent)] py-3 font-semibold text-[var(--on-accent)]"
+                  >
+                    能造句
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const list = [...chunkAnswers, { chunkId: item.chunkId, can: false }];
+                      setChunkAnswers(list);
+                      setChunkScore((s) => ({ can: s.can, total: s.total + 1 }));
+                      setChunkIndex((i) => i + 1);
+                      setChunkRevealed(false);
+                      if (list.length >= chunkItems.length) submitChunks.mutate(list);
+                    }}
+                    className="rounded-[14px] bg-[var(--danger-soft)] py-3 font-semibold text-[var(--danger)]"
+                  >
+                    还不能
+                  </button>
+                </div>
+              </>
+            )}
+          </article>
+        )}
+      </div>
+    );
+  }
+
+  if (phase === "result" && result) {
+    return (
+      <div className="mx-auto w-full max-w-[720px] px-4 sm:px-6 lg:max-w-[840px] lg:px-8 pb-10 md:pb-12">
+        {header}
+        {notice && (
+          <p role="alert" className="mb-3 rounded-[14px] bg-[var(--danger-soft)] p-3 text-sm text-[var(--danger)]">
+            {notice}
+          </p>
+        )}
+        <div className="rounded-[20px] bg-[var(--surface)] p-5 md:p-8">
+          <p className="text-sm text-[var(--dim)]">诊断结果</p>
+          <p className="mt-1 text-2xl font-bold">
+            估算已识约 {result.estimatedKnown.toLocaleString()} 词
+          </p>
+          <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+            180 词答对 {result.correct} 个。建议新词从{" "}
+            <span className="font-semibold text-[var(--accent)]">{result.suggestedStart}</span>{" "}
+            层开始——这是第一个正确率低于 85% 的层，往下是巩固区，往上是拉伸区。
+            {(result.markedKnown > 0 || result.markedNew > 0) &&
+              `已按诊断落库：${result.markedKnown} 个进熟词本待确认（记得，30 天后抽查），${result.markedNew} 个进生词本（眼熟按模糊 3–5 天、不会按忘了 1–3 天，会优先排进新词队列）${result.skipped > 0 ? `；${result.skipped} 个已评分过的词未覆盖` : ""}。`}
+          </p>
+          <div className="mt-5 space-y-3">
+            {result.perLevel.map((level) => (
+              <div key={level.cefr}>
+                <div className="mb-1 flex items-baseline justify-between text-sm">
+                  <span className="font-semibold">
+                    {level.cefr}
+                    {level.cefr === result.suggestedStart && (
+                      <span className="ml-2 text-xs font-medium text-[var(--accent)]">建议起始层</span>
+                    )}
+                  </span>
+                  <span className="text-[var(--dim)]">
+                    {level.correct}/{level.total} · {Math.round(level.accuracy * 100)}% · 估识{" "}
+                    {level.estimatedKnown.toLocaleString()}/{level.libraryTotal.toLocaleString()}
+                  </span>
+                </div>
+                <ProgressBar value={level.correct} total={Math.max(level.total, 1)} />
+              </div>
+            ))}
+          </div>
+          <div className="mt-6 flex flex-col gap-2">
+            <button
+              type="button"
+              disabled={applyStart.isPending}
+              onClick={() => applyStart.mutate(result.suggestedStart)}
+              className="rounded-[14px] bg-[var(--accent)] py-3 font-semibold text-[var(--on-accent)] disabled:opacity-50"
+            >
+              从 {result.suggestedStart} 层开始学新词
+            </button>
+            <button
+              type="button"
+              onClick={onExit}
+              className="rounded-[14px] bg-[var(--fill)] py-3 font-semibold"
+            >
+              先回今日看看
+            </button>
+          </div>
+          <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">
+            起始层随时可以在「我的 → 学习设置」里改；低层词也不会消失，词库里随时能查、能进生词本或熟词本。
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // words phase
+  return (
+    <div className="mx-auto w-full max-w-[720px] px-4 sm:px-6 lg:max-w-[840px] lg:px-8 pb-10 md:pb-12">
+      {header}
+      <ProgressBar value={answers.size} total={items.length} />
+      {notice && (
+        <p role="alert" className="mt-3 rounded-[14px] bg-[var(--danger-soft)] p-3 text-sm text-[var(--danger)]">
+          {notice}
+        </p>
+      )}
+      {allAnswered ? (
+        <div className="mt-4 rounded-[20px] bg-[var(--surface)] p-6 text-center">
+          <p className="text-lg font-semibold">180 词答完了</p>
+          <div className="mx-auto mt-4 flex max-w-md items-center justify-between gap-4 rounded-[16px] bg-[var(--fill)] px-4 py-3 text-left">
+            <span className="text-[15px] leading-snug">
+              把诊断结果写入生/熟词本
+              <span className="block text-[13px] text-[var(--dim)]">
+                会且答对进熟词本（30 天抽查）· 眼熟进生词本（模糊 3–5 天）· 不会进生词本（忘了 1–3 天）；关掉只记录结果
+              </span>
+            </span>
+            <Switch
+              checked={markKnown}
+              onChange={setMarkKnown}
+              label="把诊断结果写入生词本和熟词本"
+            />
+          </div>
+          <button
+            type="button"
+            disabled={submit.isPending}
+            onClick={() => submit.mutate()}
+            className="mt-5 rounded-[14px] bg-[var(--accent)] px-6 py-3 font-semibold text-[var(--on-accent)] disabled:opacity-50"
+          >
+            {submit.isPending ? "正在计算…" : "查看诊断结果"}
+          </button>
+        </div>
+      ) : current ? (
+        <article className="mt-4 rounded-[20px] bg-[var(--surface)] p-5 md:p-8">
+          <p className="text-sm text-[var(--dim)]">
+            第 {index + 1} 题 · 先凭直觉判断，不要查
+          </p>
+          <h1 className="headword mt-2 text-4xl font-bold md:text-5xl">{current.word}</h1>
+          <div className="mt-2.5">
+            <PronunciationRow
+              text={current.word}
+              ipaUk={current.ipaUk}
+              ipaUs={current.ipaUs}
+            />
+          </div>
+
+          {pendingRating === null ? (
+            <div className="mt-6 grid grid-cols-3 gap-2">
+              {(["会", "眼熟", "不会"] as const).map((rating) => (
+                <button
+                  key={rating}
+                  type="button"
+                  aria-label={
+                    rating === "会"
+                      ? "会，对应记得，进熟词本"
+                      : rating === "眼熟"
+                        ? "眼熟，对应模糊，进生词本"
+                        : "不会，对应忘了，进生词本"
+                  }
+                  onClick={() => setPendingRating(rating)}
+                  className={`min-h-16 rounded-[16px] py-3 font-semibold active:scale-[0.98] ${
+                    rating === "会"
+                      ? "quad-good"
+                      : rating === "眼熟"
+                        ? "quad-hard"
+                        : "quad-again"
+                  }`}
+                >
+                  {rating}
+                  <span className="mt-0.5 block text-xs font-normal opacity-80">
+                    {rating === "会"
+                      ? "对应记得 · 熟词本"
+                      : rating === "眼熟"
+                        ? "对应模糊 · 生词本"
+                        : "对应忘了 · 生词本"}
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="mt-5 hairline-t pt-4">
+              <p className="text-[17px] font-medium leading-relaxed">{current.meaningsZh}</p>
+              {pendingRating === "不会" ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    recordAnswer({ wordId: current.wordId, rating: "不会", correct: false })
+                  }
+                  className="mt-5 w-full rounded-[14px] bg-[var(--accent)] py-3 font-semibold text-[var(--on-accent)]"
+                >
+                  记下了，下一题
+                </button>
+              ) : (
+                <>
+                  <p className="mt-3 text-sm text-[var(--dim)]">
+                    你刚才想的意思，和这个对得上吗？
+                  </p>
+                  <div className="mt-2 grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        recordAnswer({ wordId: current.wordId, rating: pendingRating, correct: true })
+                      }
+                      className="rounded-[14px] bg-[var(--accent)] py-3 font-semibold text-[var(--on-accent)]"
+                    >
+                      我说对了
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        recordAnswer({ wordId: current.wordId, rating: pendingRating, correct: false })
+                      }
+                      className="rounded-[14px] bg-[var(--danger-soft)] py-3 font-semibold text-[var(--danger)]"
+                    >
+                      没说对
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+          <div className="mt-5 flex justify-between text-sm">
+            <button
+              type="button"
+              disabled={index === 0}
+              onClick={() => {
+                setIndex((i) => Math.max(0, i - 1));
+                setPendingRating(null);
+              }}
+              className="text-[var(--accent)] disabled:opacity-40"
+            >
+              上一题
+            </button>
+            <button
+              type="button"
+              onClick={onExit}
+              className="text-[var(--accent)]"
+            >
+              先暂停，进度已保存
+            </button>
+          </div>
+        </article>
+      ) : null}
+    </div>
+  );
+}

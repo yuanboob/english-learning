@@ -1,0 +1,8 @@
+{
+  "description": "An interactive English vocabulary learning app with diagnostic testing, word study cards, spaced repetition review, chunk pattern practice, and progress tracking.",
+  "entry": "client/dist/index.html",
+  "name": "英语单词学习应用",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "ying-yu-dan-ci-xue-xi-ying-yong"
+}
