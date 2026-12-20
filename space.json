@@ -1,5 +1,5 @@
 {
-  "description": "An interactive English vocabulary learning app with diagnostic testing, word study cards, spaced repetition review, chunk pattern practice, and progress tracking.",
+  "description": "An English vocabulary learning app with 11,000 words, chunks, patterns, diagnostic testing, spaced repetition review, and progress tracking.",
   "entry": "client/dist/index.html",
   "name": "英语单词学习应用",
   "platformVersion": 33,

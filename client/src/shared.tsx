@@ -4,10 +4,27 @@ useCallback,
 useEffect,
 useRef,
 useState,
-useSyncExternalStore,
 type ReactNode,
 } from "react";
 import { api, type ApiResponse } from "./api";
+import { speak } from "./speech";
+export {
+  ACCENT_META,
+  PronunciationRow,
+  SpeakButton,
+  SpeakButtons,
+  setPhonicsEnabled,
+  setPrimaryAccent,
+  speak,
+  speakQueue,
+  speakSequence,
+  speechSupported,
+  stopSpeaking,
+  usePhonicsEnabled,
+  usePrimaryAccent,
+  type Accent,
+  type SpeechPart,
+} from "./speech";
 
 export type Home = ApiResponse<typeof api, "getHome">;
 export type Settings = Home["settings"];
@@ -34,33 +51,58 @@ export function todayLocal(): string {
 }
 
 /**
- * Daily load estimate, calibrated so the 180-day reference rhythm
- * （新词 12 · 词块 3 · 句型 2) plus a typical due-review queue lands at
- * ≈45 minutes: new word ≈2.75 min, chunk ≈1.5, pattern ≈2, due check
- * ≈0.75 each. 12/3/2 alone ≈42 min; with ~4 due checks ≈45.
- * Used only to warn when settings drift apart — never to change them.
+ * Daily load estimate for the five-step loop. Depth is behaviour now:
+ * D1 学+选 ≈1.0 min, D2 学+读+选+拼 ≈2.2, D3 五步+造句 ≈3.4; auto uses
+ * the D2-weighted average. Turning the read step off subtracts its time.
+ * Chunk/pattern simplified loops keep their own coefficients; due review
+ * uses the same depth scale at a slightly faster recall pace. Used only
+ * to warn when settings drift apart — never to change them.
  */
-export const LOAD_MINUTES = { newWord: 2.75, chunk: 1.5, pattern: 2, review: 0.75 };
+export const LOAD_MINUTES = {
+  depth: { D1: 1.0, D2: 2.2, D3: 3.4, auto: 2.2 },
+  reviewDepth: { D1: 0.7, D2: 1.5, D3: 2.4, auto: 1.5 },
+  chunk: 1.5,
+  pattern: 2,
+  readStep: 0.35,
+};
+export type LearningIntensity = "auto" | "D1" | "D2" | "D3";
 export function loadEstimate(
   settings: {
     dailyNew: number;
     dailyMinutes: number;
     chunkDaily: number;
     patternDaily: number;
+    learningIntensity?: string;
+    readStepEnabled?: boolean;
   },
   dueCount = 0,
 ) {
-  const newMinutes = settings.dailyNew * LOAD_MINUTES.newWord;
+  const intensity = (
+    ["auto", "D1", "D2", "D3"].includes(settings.learningIntensity ?? "")
+      ? settings.learningIntensity
+      : "auto"
+  ) as LearningIntensity;
+  const readOff = settings.readStepEnabled === false && intensity !== "D1";
+  const newWordPerItem = Math.max(
+    0.6,
+    LOAD_MINUTES.depth[intensity] - (readOff ? LOAD_MINUTES.readStep : 0),
+  );
+  const reviewPerItem = Math.max(
+    0.5,
+    LOAD_MINUTES.reviewDepth[intensity] -
+      (readOff ? LOAD_MINUTES.readStep * 0.8 : 0),
+  );
+  const newMinutes = settings.dailyNew * newWordPerItem;
   const chunkPatternMinutes =
     settings.chunkDaily * LOAD_MINUTES.chunk +
     settings.patternDaily * LOAD_MINUTES.pattern;
-  const reviewMinutes = dueCount * LOAD_MINUTES.review;
+  const reviewMinutes = dueCount * reviewPerItem;
   const estimatedMinutes = Math.round(newMinutes + chunkPatternMinutes + reviewMinutes);
   const suggestedNew = Math.max(
     1,
     Math.round(
       (settings.dailyMinutes - chunkPatternMinutes - reviewMinutes) /
-        LOAD_MINUTES.newWord,
+        newWordPerItem,
     ),
   );
   const overloaded = estimatedMinutes > settings.dailyMinutes * 1.15;
@@ -77,6 +119,10 @@ export function loadEstimate(
     chunkPatternMinutes: Math.round(chunkPatternMinutes),
     reviewMinutes: Math.round(reviewMinutes),
     dueCount,
+    intensity,
+    newWordPerItem: Math.round(newWordPerItem * 100) / 100,
+    reviewPerItem: Math.round(reviewPerItem * 100) / 100,
+    readStepEnabled: settings.readStepEnabled !== false,
   };
 }
 
@@ -434,289 +480,6 @@ export const DEPTH_LABELS: Record<string, string> = {
   D3: "D3 深学",
 };
 
-export type Accent = "en-GB" | "en-US";
-
-export const ACCENT_META: { accent: Accent; short: string; label: string }[] = [
-  { accent: "en-GB", short: "英", label: "英音" },
-  { accent: "en-US", short: "美", label: "美音" },
-];
-
-/**
- * 主攻口音 (primary accent) — one global value, persisted in settings and
- * mirrored here so every card, example and collocation reads the same
- * accent without prop drilling. App syncs it from getHome; 「我的」 sets it
- * the moment the segmented control changes (before the save returns), so
- * highlighting flips instantly everywhere.
- */
-let primaryAccent: Accent = "en-GB";
-const accentListeners = new Set<() => void>();
-
-export function setPrimaryAccent(next: string | null | undefined) {
-  if (next !== "en-GB" && next !== "en-US") return;
-  if (next === primaryAccent) return;
-  primaryAccent = next;
-  accentListeners.forEach((fn) => fn());
-}
-
-export function usePrimaryAccent(): Accent {
-  return useSyncExternalStore(
-    (onChange) => {
-      accentListeners.add(onChange);
-      return () => accentListeners.delete(onChange);
-    },
-    () => primaryAccent,
-    () => primaryAccent,
-  );
-}
-
-/**
- * 自然拼读拆分开关 — same pattern as the primary accent: persisted in
- * settings, mirrored here so every card flips together. App syncs it
- * from getHome; the card panel and 「我的」 set it optimistically.
- */
-let phonicsEnabled = true;
-const phonicsListeners = new Set<() => void>();
-
-export function setPhonicsEnabled(next: boolean | null | undefined) {
-  if (typeof next !== "boolean" || next === phonicsEnabled) return;
-  phonicsEnabled = next;
-  phonicsListeners.forEach((fn) => fn());
-}
-
-export function usePhonicsEnabled(): boolean {
-  return useSyncExternalStore(
-    (onChange) => {
-      phonicsListeners.add(onChange);
-      return () => phonicsListeners.delete(onChange);
-    },
-    () => phonicsEnabled,
-    () => phonicsEnabled,
-  );
-}
-
-function pickVoice(lang: Accent): SpeechSynthesisVoice | undefined {
-  const norm = (v: string) => v.replace("_", "-").toLowerCase();
-  const voices = window.speechSynthesis.getVoices();
-  return (
-    voices.find((v) => norm(v.lang) === norm(lang)) ??
-    voices.find((v) => norm(v.lang).startsWith(norm(lang))) ??
-    voices.find((v) => norm(v.lang).startsWith("en"))
-  );
-}
-
-export function speak(text: string, lang: Accent = primaryAccent, rate = 0.92) {
-  if (!("speechSynthesis" in window)) return;
-  window.speechSynthesis.cancel();
-  const utter = new SpeechSynthesisUtterance(text);
-  utter.lang = lang;
-  utter.rate = rate;
-  const voice = pickVoice(lang);
-  if (voice) utter.voice = voice;
-  window.speechSynthesis.speak(utter);
-}
-
-/**
- * Speak a sequence back-to-back （逐音节拼读 → 整词）, calling onStart as
- * each part begins so the UI can highlight in sync. A later speak() or
- * speakQueue() cancels the rest of the sequence.
- */
-export function speakQueue(
-  parts: { text: string; rate?: number; onStart?: () => void }[],
-  lang: Accent = primaryAccent,
-  onDone?: () => void,
-) {
-  if (!("speechSynthesis" in window) || parts.length === 0) {
-    onDone?.();
-    return;
-  }
-  window.speechSynthesis.cancel();
-  const voice = pickVoice(lang);
-  parts.forEach((part, i) => {
-    const utter = new SpeechSynthesisUtterance(part.text);
-    utter.lang = lang;
-    utter.rate = part.rate ?? 0.8;
-    if (voice) utter.voice = voice;
-    utter.onstart = () => part.onStart?.();
-    if (i === parts.length - 1) {
-      utter.onend = () => onDone?.();
-      utter.onerror = () => onDone?.();
-    }
-    window.speechSynthesis.speak(utter);
-  });
-}
-
-export function stopSpeaking() {
-  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
-}
-
-/**
- * One accent side of the pronunciation row: 「英 /ˈælfəbet/ [🔊 英]」.
- * The primary （主攻） side is a tinted blue pill with heavier text; the
- * other side stays a quiet gray pill for comparison listening.
- */
-function AccentSide({
-  text,
-  accent,
-  ipa,
-  primary,
-  showIpa = true,
-}: {
-  text: string;
-  accent: Accent;
-  ipa?: string;
-  primary: boolean;
-  showIpa?: boolean;
-}) {
-  const meta = ACCENT_META.find((m) => m.accent === accent) ?? ACCENT_META[0]!;
-  const canSpeak = "speechSynthesis" in window;
-  return (
-    <span className="inline-flex items-center gap-2">
-      <span
-        className={`text-[15px] leading-snug ${
-          primary
-            ? "font-semibold text-[var(--text)]"
-            : "font-medium text-[var(--dim)]"
-        }`}
-      >
-        {meta.short}
-        {showIpa && ipa ? (
-          <span className="ipa ml-1.5 font-normal">{ipa}</span>
-        ) : null}
-      </span>
-      {canSpeak && (
-        <button
-          type="button"
-          aria-label={`${meta.label}发音 ${text}${primary ? "（主攻口音）" : ""}`}
-          onClick={() => speak(text, accent)}
-          className={`inline-flex min-h-11 shrink-0 items-center gap-1 rounded-full px-3.5 py-1.5 text-sm ${
-            primary
-              ? "bg-[var(--accent-soft)] font-semibold text-[var(--accent)]"
-              : "bg-[var(--fill)] font-medium text-[var(--dim)]"
-          }`}
-        >
-          <Volume2 size={15} strokeWidth={2.2} /> {meta.short}
-        </button>
-      )}
-    </span>
-  );
-}
-
-/**
- * Dual-accent pronunciation row under the headword, per the reference:
- * 「英 /ipa/ [🔊 英]　美 /ipa/ [🔊 美]」 with the primary side highlighted.
- * Both IPAs show even when identical (the two accents still sound
- * different); when the dataset has only one IPA, that one shows once with
- * both speak buttons. Wraps to two lines on narrow screens instead of
- * truncating. `trailing` (e.g. the CEFR badge) sits at the row's end.
- */
-export function PronunciationRow({
-  text,
-  ipaUk,
-  ipaUs,
-  trailing,
-}: {
-  text: string;
-  ipaUk?: string;
-  ipaUs?: string;
-  trailing?: ReactNode;
-}) {
-  const primary = usePrimaryAccent();
-  const uk = ipaUk?.trim() ?? "";
-  const us = ipaUs?.trim() ?? "";
-  const singleIpa = !uk || !us ? uk || us : "";
-  if (!uk && !us) {
-    // No source IPA （句型：搭配/语法均无源音标）: never invent one — just the two
-    // speak pills, primary accent highlighted.
-    return (
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-        <SpeakButtons text={text} />
-        {trailing && <span className="ml-auto shrink-0">{trailing}</span>}
-      </div>
-    );
-  }
-  return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-      {singleIpa ? (
-        <>
-          <span className="ipa text-[15px] text-[var(--dim)]">{singleIpa}</span>
-          <AccentSide
-            text={text}
-            accent="en-GB"
-            primary={primary === "en-GB"}
-            showIpa={false}
-          />
-          <AccentSide
-            text={text}
-            accent="en-US"
-            primary={primary === "en-US"}
-            showIpa={false}
-          />
-        </>
-      ) : (
-        <>
-          <AccentSide
-            text={text}
-            accent="en-GB"
-            ipa={uk}
-            primary={primary === "en-GB"}
-          />
-          <AccentSide
-            text={text}
-            accent="en-US"
-            ipa={us}
-            primary={primary === "en-US"}
-          />
-        </>
-      )}
-      {trailing && <span className="ml-auto shrink-0">{trailing}</span>}
-    </div>
-  );
-}
-
-/** Dual speak pills without IPA (primary highlighted), for compact spots. */
-export function SpeakButtons({ text, small }: { text: string; small?: boolean }) {
-  const primary = usePrimaryAccent();
-  if (!("speechSynthesis" in window)) return null;
-  return (
-    <span className="inline-flex gap-1.5">
-      {ACCENT_META.map(({ accent, short, label }) => (
-        <button
-          key={accent}
-          type="button"
-          aria-label={`${label}发音 ${text}${primary === accent ? "（主攻口音）" : ""}`}
-          onClick={() => speak(text, accent)}
-          className={`inline-flex min-h-11 items-center gap-1 rounded-full py-1 ${
-            small ? "px-3 text-[13px]" : "px-3.5 text-sm"
-          } ${
-            primary === accent
-              ? "bg-[var(--accent)] font-semibold text-[var(--on-accent)]"
-              : "bg-[var(--fill)] font-medium text-[var(--dim)]"
-          }`}
-        >
-          <Volume2 size={small ? 13 : 15} strokeWidth={2.2} /> {short}
-        </button>
-      ))}
-    </span>
-  );
-}
-
-/** Single pill pronunciation button in the primary accent. */
-export function SpeakButton({ text }: { text: string }) {
-  const primary = usePrimaryAccent();
-  if (!("speechSynthesis" in window)) return null;
-  const label = primary === "en-GB" ? "英音" : "美音";
-  return (
-    <button
-      type="button"
-      aria-label={`${label}发音 ${text}（主攻口音）`}
-      onClick={() => speak(text, primary)}
-      className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-sm font-semibold text-[var(--on-accent)]"
-    >
-      <Volume2 size={16} strokeWidth={2.2} /> 发音
-    </button>
-  );
-}
-
 export function Badge({ children, tone }: { children: ReactNode; tone?: "accent" | "danger" | "amber" }) {
   const styles =
     tone === "danger"
@@ -776,7 +539,7 @@ function parseSenses(word: Word): Sense[] {
 }
 
 /** Highlight the headword (and its common inflections) inside an example. */
-function Highlighted({ text, word }: { text: string; word: string }) {
+export function Highlighted({ text, word }: { text: string; word: string }) {
   const base = word.toLowerCase();
   const variants = new Set([
     base,
@@ -803,7 +566,7 @@ function Highlighted({ text, word }: { text: string; word: string }) {
     <>
       {parts.map((part, i) =>
         variants.has(part.toLowerCase()) ? (
-          <strong key={i} className="font-bold text-[var(--danger-fill)]">
+          <strong key={i} className="font-bold text-[var(--danger-fill)] underline decoration-2 underline-offset-4">
             {part}
           </strong>
         ) : (
@@ -863,6 +626,7 @@ type WordTab = "collocations" | "family" | "synonyms" | "mnemonic" | "chunks";
  */
 export function WordBody({
   word,
+  hideExamples = false,
   onOpenWord,
   onOpenChunk,
   onOpenPattern,
@@ -870,6 +634,7 @@ export function WordBody({
   word: Word;
   depth?: string;
   showAll?: boolean;
+  hideExamples?: boolean;
   onOpenWord?: (id: number) => void;
   onOpenChunk?: (id: string) => void;
   onOpenPattern?: (id: string) => void;
@@ -1142,7 +907,8 @@ export function WordBody({
 
       {/* Example + detail tabs: stacked on phone, two columns on large
           tablet where the card is wide enough for both. */}
-      <div className="@3xl:grid @3xl:grid-cols-2 @3xl:items-start @3xl:gap-6">
+      <div className={hideExamples ? "" : "@3xl:grid @3xl:grid-cols-2 @3xl:items-start @3xl:gap-6"}>
+      {!hideExamples && (
       <div className="mt-4 rounded-[16px] bg-[var(--surface-alt)] p-4 @3xl:mt-5">
         <div className="mb-2 flex min-h-9 items-center justify-between gap-3">
           <p className="text-[13px] font-semibold uppercase tracking-wide text-[var(--dim)]">例句</p>
@@ -1179,6 +945,7 @@ export function WordBody({
           )}
         </div>
       </div>
+      )}
 
       {tabs.length > 0 && (
         <div className="mt-5">
@@ -1215,10 +982,12 @@ export function WordBody({
 export function ChunkBody({
   chunk,
   showAll,
+  hideExamples = false,
   onOpenWord,
 }: {
   chunk: Chunk;
   showAll?: boolean;
+  hideExamples?: boolean;
   onOpenWord?: (id: number) => void;
 }) {
   const collocations = parseCollocations(chunk.collocations);
@@ -1242,6 +1011,7 @@ export function ChunkBody({
           <PatternText pattern={chunk.pattern} />
         </p>
       </div>
+      {!hideExamples && (
       <div className="rounded-[16px] bg-[var(--surface-alt)] p-4">
         <p className="mb-1 text-[13px] font-semibold uppercase tracking-wide text-[var(--dim)]">例句</p>
         <div className="py-2">
@@ -1253,6 +1023,7 @@ export function ChunkBody({
           </div>
         )}
       </div>
+      )}
       {collocations.length > 0 && (
         <div className="@xl:col-span-2 hairline-t pt-3">
           <p className="mb-1.5 text-xs font-semibold tracking-wide text-[var(--dim)]">常见搭配</p>
@@ -1319,9 +1090,11 @@ export function ChunkBody({
  */
 export function PatternBody({
   pattern,
+  hideExamples = false,
   onOpenWord,
 }: {
   pattern: SentencePattern;
+  hideExamples?: boolean;
   onOpenWord?: (id: number) => void;
 }) {
   const collocations = parseCollocations(pattern.collocations);
@@ -1348,6 +1121,7 @@ export function PatternBody({
           <SlotChips pattern={pattern.pattern} />
         </span>
       </div>
+      {!hideExamples && (
       <div className="rounded-[16px] bg-[var(--surface-alt)] p-4">
         <p className="mb-1 text-[13px] font-semibold uppercase tracking-wide text-[var(--dim)]">例句</p>
         <div className="py-2">
@@ -1359,6 +1133,7 @@ export function PatternBody({
           </div>
         )}
       </div>
+      )}
       {collocations.length > 0 && (
         <div className="@xl:col-span-2 hairline-t pt-3">
           <p className="mb-1.5 text-xs font-semibold tracking-wide text-[var(--dim)]">常见搭配</p>

@@ -3,7 +3,6 @@ import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import {
 CEFR_LEVELS,
-GOAL_TOPIC_BOOST,
 cefrIndex,
 dataset,
 defaultDepth,
@@ -11,1381 +10,326 @@ type Chunk,
 type SentencePattern,
 type Word,
 } from "./dataset";
+import {
+type AnyProgressRow,
+CHUNK_CATEGORY_ORDER,
+type Confidence,
+PATTERN_CATEGORY_ORDER,
+applyGrade,
+applyManualMark,
+chunkDetail,
+chunkHeadVerb,
+chunkOut,
+confidenceOf,
+dailyAllowance,
+dayStartUtc,
+displayChunkMeanings,
+dueBeforeFor,
+enrichWord,
+familiarityForGrade,
+formalCheckRows,
+gradeEnum,
+gradeEventType,
+gradePreviewShape,
+gradePreviews,
+intervalLabel,
+isDue,
+isLegacySchedule,
+isScheduled,
+legacyAlignmentPlan,
+libraryItemShape,
+loadSettings,
+localDate,
+manualPreviews,
+newWordCandidates,
+patternDetail,
+patternOut,
+progressOut,
+progressShape,
+saveSentence,
+sentenceMap,
+settingsOut,
+settingsShape,
+shiftDate,
+shuffle,
+srsStateOf,
+streakFrom,
+todayCounts,
+tzOffsetMinutes,
+withSentence,
+wordDetail
+} from "./core";
+import {
+BUILTIN_COURSES,
+courseRefs,
+courseSummary,
+ensureBuiltinCourses,
+getCourseRow,
+importCommit,
+importPreview,
+loadProgressMaps,
+progressOf,
+resolveRefDisplay,
+summarizeRefs,
+type CourseRef,
+type CourseRow,
+type CourseSummary,
+} from "./courses";
 
-// ---------- shared shapes ----------
 
-/** Precomputed phonics record (see dataset.ts / phonics-data.ts). */
-interface PhonicsRecordShape {
-  irregular: boolean;
-  syllables: {
-    text: string;
-    kinds: string;
-    phonemes: string[];
-    stress: number;
-    coreStart: number;
-    coreEnd: number;
-    type: string;
-  }[];
-  units:
-    | {
-        grapheme: string;
-        phonemes: string[];
-        syllable: number;
-        kind: "consonant" | "vowel" | "silent";
-        rule: string | null;
-      }[]
-    | null;
-  alt: PhonicsRecordShape | null;
+// ---------- 统一评分通道（地基）：四类条目共用调度/日志/撤销 ----------
+// gradeWord/gradeChunk/gradePattern 是薄封装；课程学习与自定义词条
+// 直接走 gradeItem。所有结果写同一生熟模型 + review_log，一本账。
+export type GradeKind = "word" | "chunk" | "pattern" | "custom";
+
+async function gradeItemCore(
+  ctx: Ctx,
+  args: {
+    kind: GradeKind;
+    id: string;
+    grade: z.infer<typeof gradeEnum>;
+    mode: string;
+    depth?: "D1" | "D2" | "D3";
+    responseMs?: number;
+    sentence?: string;
+    requeue?: boolean;
+    localDate: string;
+    tzOffsetMinutes?: number;
+  },
+) {
+  const db = ctx.db<typeof schema>();
+  const { wordById, chunkById, patternById } = await dataset();
+  let cefr: string | undefined;
+  let wordDepth: "D1" | "D2" | "D3" = "D2";
+  if (args.kind === "word") {
+    const word = wordById.get(Number(args.id));
+    if (!word) throw new Error("词库中没有这个词");
+    cefr = word.cefr;
+    wordDepth = defaultDepth(word.valueScore);
+  } else if (args.kind === "chunk") {
+    const chunk = chunkById.get(args.id);
+    if (!chunk) throw new Error("词块库中没有这一条");
+    cefr = chunk.cefr;
+  } else if (args.kind === "pattern") {
+    const pattern = patternById.get(args.id);
+    if (!pattern) throw new Error("句型库中没有这一条");
+    cefr = pattern.cefr;
+  } else {
+    const rows = await db
+      .select()
+      .from(schema.customItems)
+      .where(eq(schema.customItems.id, args.id));
+    if (!rows[0]) throw new Error("自定义词条不存在");
+  }
+  const prevRows =
+    args.kind === "word"
+      ? await db.select().from(schema.wordProgress).where(eq(schema.wordProgress.wordId, Number(args.id)))
+      : args.kind === "chunk"
+        ? await db.select().from(schema.chunkProgress).where(eq(schema.chunkProgress.chunkId, args.id))
+        : args.kind === "pattern"
+          ? await db.select().from(schema.patternProgress).where(eq(schema.patternProgress.patternId, args.id))
+          : await db.select().from(schema.customProgress).where(eq(schema.customProgress.customId, args.id));
+  const prev = prevRows[0] as AnyProgressRow | undefined;
+  const now = new Date();
+  const srs = applyGrade(srsStateOf(prev), args.grade, now, args.responseMs ?? null, cefr);
+  const correct = args.grade === "again" ? 0 : 1;
+  const common = {
+    status: srs.status,
+    ease: srs.ease,
+    intervalDays: srs.intervalDays,
+    reps: srs.reps,
+    lapses: srs.lapses,
+    correctCount: (prev?.correctCount ?? 0) + correct,
+    wrongCount: (prev?.wrongCount ?? 0) + (1 - correct),
+    starred: prev?.starred ?? 0,
+    familiarity: familiarityForGrade(args.grade),
+    confidence: srs.confidence,
+    dueAt: srs.dueAt,
+    scheduleVersion: 1,
+    firstLearnedAt: prev?.firstLearnedAt ?? now,
+    lastReviewedAt: now,
+    updatedAt: now,
+  };
+  let saved: AnyProgressRow | undefined;
+  if (args.kind === "word") {
+    const values = {
+      wordId: Number(args.id),
+      depth: args.depth ?? (prev && "depth" in prev ? prev.depth : wordDepth),
+      ...common,
+    };
+    [saved] = prev
+      ? await db.update(schema.wordProgress).set(values).where(eq(schema.wordProgress.wordId, Number(args.id))).returning()
+      : await db.insert(schema.wordProgress).values(values).returning();
+  } else if (args.kind === "chunk") {
+    const values = { chunkId: args.id, ...common };
+    [saved] = prev
+      ? await db.update(schema.chunkProgress).set(values).where(eq(schema.chunkProgress.chunkId, args.id)).returning()
+      : await db.insert(schema.chunkProgress).values(values).returning();
+  } else if (args.kind === "pattern") {
+    const values = { patternId: args.id, ...common };
+    [saved] = prev
+      ? await db.update(schema.patternProgress).set(values).where(eq(schema.patternProgress.patternId, args.id)).returning()
+      : await db.insert(schema.patternProgress).values(values).returning();
+  } else {
+    const values = { customId: args.id, ...common };
+    [saved] = prev
+      ? await db.update(schema.customProgress).set(values).where(eq(schema.customProgress.customId, args.id)).returning()
+      : await db.insert(schema.customProgress).values(values).returning();
+  }
+  const [log] = await db
+    .insert(schema.reviewLog)
+    .values({
+      kind: args.kind,
+      itemId: args.id,
+      mode: args.mode,
+      grade: args.grade,
+      correct,
+      responseMs: args.responseMs ?? null,
+      prevIntervalDays: prev?.intervalDays ?? 0,
+      intervalDays: srs.intervalDays,
+      prevConfidence: confidenceOf(prev),
+      confidence: srs.confidence,
+      prevStateJson: JSON.stringify(prev ?? null),
+      eventType: gradeEventType(
+        prev,
+        dueBeforeFor(args.localDate, args.tzOffsetMinutes),
+        args.requeue,
+      ),
+      prevDueAt: prev?.dueAt ?? null,
+      localDate: args.localDate,
+    })
+    .returning({ id: schema.reviewLog.id });
+  await saveSentence(ctx, args.kind, args.id, args.sentence);
+  ctx.invalidateQueries();
+  return {
+    progress: progressOut(saved) as z.infer<typeof progressShape>,
+    nextLabel: intervalLabel(srs.intervalDays),
+    logId: log?.id ?? 0,
+    gradePreviews: gradePreviews(srsStateOf(saved), cefr),
+  };
 }
 
-const phonicsRecordShape: z.ZodType<PhonicsRecordShape> = z.lazy(() =>
-  z.object({
-    irregular: z.boolean(),
-    syllables: z.array(
-      z.object({
-        text: z.string(),
-        kinds: z.string(),
-        phonemes: z.array(z.string()),
-        stress: z.number(),
-        coreStart: z.number(),
-        coreEnd: z.number(),
-        type: z.string(),
-      }),
-    ),
-    units: z
-      .array(
-        z.object({
-          grapheme: z.string(),
-          phonemes: z.array(z.string()),
-          syllable: z.number(),
-          kind: z.enum(["consonant", "vowel", "silent"]),
-          rule: z.string().nullable(),
-        }),
-      )
-      .nullable(),
-    alt: phonicsRecordShape.nullable(),
+
+const courseOutShape = z.object({
+  id: z.string(),
+  name: z.string(),
+  type: z.string(),
+  group: z.string(),
+  coverColor: z.string(),
+  coverIcon: z.string(),
+  dailyAmount: z.number(),
+  mode: z.string(),
+  archived: z.boolean(),
+  active: z.boolean(),
+  total: z.number(),
+  learned: z.number(),
+  known: z.number(),
+  mastered: z.number(),
+  newBook: z.number(),
+  due: z.number(),
+  remaining: z.number(),
+  percent: z.number(),
+  unitCount: z.number(),
+  finishDate: z.string().nullable(),
+  kinds: z.object({
+    word: z.number(),
+    chunk: z.number(),
+    pattern: z.number(),
+    custom: z.number(),
   }),
-);
+});
 
-const EMPTY_PHONICS: PhonicsRecordShape = {
-  irregular: true,
-  syllables: [],
-  units: null,
-  alt: null,
-};
+function courseOut(course: CourseRow, summary: CourseSummary) {
+  return {
+    id: course.id,
+    name: course.name,
+    type: course.type,
+    group:
+      course.type === "builtin"
+        ? (BUILTIN_COURSES.find((b) => b.id === course.builtinKey)?.group ?? "内置课程")
+        : "我的课程",
+    coverColor: course.coverColor,
+    coverIcon: course.coverIcon,
+    dailyAmount: course.dailyAmount,
+    mode: course.mode,
+    archived: course.archived !== 0,
+    active: course.active !== 0,
+    ...summary,
+  };
+}
 
-const wordDetail = z.object({
+// ---------- 音素详情卡 / 互动音标表（内容批，只读） ----------
+// canonical 符号为英式 RP 44 音素；美式按对应关系检索：/ɒ/→/ɑː/、
+// /əʊ/→/oʊ/、/ɜː/→/ɝː/、弱读 -er→/ɚ/，英式三合元音类 /ɪə eə ʊə/
+// 在美式是元音 + 卷舌 /r/ 的序列。例词真值来自 phonicsByWordId 的
+// 音节音素序列，位置按该序列的首/中/尾判定，不靠拼写猜。
+const PHONEME_SYMBOLS = [
+  "iː", "ɪ", "e", "æ", "ɑː", "ɒ", "ɔː", "ʊ", "uː", "ʌ", "ɜː", "ə",
+  "eɪ", "aɪ", "ɔɪ", "aʊ", "əʊ", "ɪə", "eə", "ʊə",
+  "p", "b", "t", "d", "k", "ɡ", "tʃ", "dʒ", "f", "v", "θ", "ð",
+  "s", "z", "ʃ", "ʒ", "h", "m", "n", "ŋ", "l", "r", "w", "j",
+] as const;
+
+function phonemePatterns(
+  symbol: string,
+  accent: "en-GB" | "en-US",
+): string[][] {
+  if (accent === "en-US") {
+    switch (symbol) {
+      case "ɒ": return [["ɑː"], ["ɑ"]];
+      case "əʊ": return [["oʊ"], ["əʊ"]];
+      case "ɜː": return [["ɝː"], ["ɝ"], ["ɜː"]];
+      case "ə": return [["ə"], ["ɚ"]];
+      case "ɑː": return [["ɑː"], ["ɑ"]];
+      case "ɔː": return [["ɔː"], ["ɔ"]];
+      case "ɪə": return [["ɪ", "r"], ["ɪə"]];
+      case "eə": return [["e", "r"], ["eə"]];
+      case "ʊə": return [["ʊ", "r"], ["ʊə"]];
+      default: return [[symbol]];
+    }
+  }
+  return [[symbol]];
+}
+
+/** 词的扁平音素序列（主口音记录；无音节时回退另一口音）。 */
+function wordPhonemeSeq(
+  phonics: { uk: { syllables: { phonemes: string[] }[] }; us: { syllables: { phonemes: string[] }[] } } | undefined,
+  accent: "en-GB" | "en-US",
+): string[] {
+  if (!phonics) return [];
+  const primary = accent === "en-GB" ? phonics.uk : phonics.us;
+  const other = accent === "en-GB" ? phonics.us : phonics.uk;
+  const record = primary.syllables.length > 0 ? primary : other;
+  return record.syllables.flatMap((s) => s.phonemes);
+}
+
+/** 命中位置集合：0 词首 / 1 词中 / 2 词尾（单音素词首尾同现）。 */
+function phonemePositions(seq: string[], patterns: string[][]): Set<number> {
+  const out = new Set<number>();
+  for (const pattern of patterns) {
+    for (let i = 0; i + pattern.length <= seq.length; i++) {
+      if (pattern.every((p, j) => seq[i + j] === p)) {
+        if (i === 0) out.add(0);
+        if (i + pattern.length === seq.length) out.add(2);
+        if (i > 0 && i + pattern.length < seq.length) out.add(1);
+      }
+    }
+  }
+  return out;
+}
+
+const phonemeExampleShape = z.object({
   id: z.number(),
   word: z.string(),
   ipaUk: z.string(),
   ipaUs: z.string(),
   cefr: z.string(),
-  topic: z.string(),
   meaningsZh: z.string(),
-  definitionEn: z.string(),
-  example1En: z.string(),
-  example1Zh: z.string(),
-  example2En: z.string(),
-  example2Zh: z.string(),
-  collocations: z.string(),
-  wordFamily: z.string(),
-  synonyms: z.string(),
-  antonyms: z.string(),
-  tipZh: z.string(),
-  wordType: z.string(),
-  methodPrimary: z.string(),
-  methodSecondary: z.string(),
-  methodNote: z.string(),
-  queueNo: z.number(),
-  valueScore: z.number(),
-  phonics: z.object({ uk: phonicsRecordShape, us: phonicsRecordShape }),
-  familyWords: z.array(
-    z.object({
-      id: z.number(),
-      word: z.string(),
-      pos: z.string(),
-      cefr: z.string(),
-      topic: z.string(),
-      valueScore: z.number(),
-      meaningsZh: z.string(),
-    }),
-  ),
-  synonymsResolved: z.array(
-    z.object({ id: z.number(), word: z.string(), cefr: z.string() }),
-  ),
-  antonymsResolved: z.array(
-    z.object({ id: z.number(), word: z.string(), cefr: z.string() }),
-  ),
-  relatedChunks: z.array(
-    z.object({
-      id: z.string(),
-      chunk: z.string(),
-      pattern: z.string(),
-      meaningsZh: z.string(),
-      cefr: z.string(),
-      category: z.string(),
-      chunkType: z.string(),
-    }),
-  ),
-  /** Sentence patterns headed by / containing this word (agree -> agree to do). */
-  relatedPatterns: z.array(
-    z.object({
-      id: z.string(),
-      pattern: z.string(),
-      meaningsZh: z.string(),
-      cefr: z.string(),
-      category: z.string(),
-      group: z.string(),
-      subcategory: z.string(),
-    }),
-  ),
-});
-
-const chunkDetail = z.object({
-  id: z.string(),
-  chunk: z.string(),
-  ipaUk: z.string(),
-  ipaUs: z.string(),
-  cefr: z.string(),
-  category: z.string(),
-  subcategory: z.string(),
-  meaningsZh: z.string(),
-  definitionEn: z.string(),
-  example1En: z.string(),
-  example1Zh: z.string(),
-  example2En: z.string(),
-  example2Zh: z.string(),
-  collocations: z.string(),
-  pattern: z.string(),
-  synonyms: z.string(),
-  antonyms: z.string(),
-  tipZh: z.string(),
-  chunkType: z.string(),
-  variantOf: z.string(),
-  /** Main/variant cross-links so near-duplicates are learned once. */
-  variants: z.array(
-    z.object({
-      id: z.string(),
-      chunk: z.string(),
-      pattern: z.string(),
-      meaningsZh: z.string(),
-      cefr: z.string(),
-      relation: z.enum(["main", "variant"]),
-    }),
-  ),
-  phonics: z.object({
-    uk: z.array(
-      z.object({ text: z.string(), record: phonicsRecordShape.nullable() }),
-    ),
-    us: z.array(
-      z.object({ text: z.string(), record: phonicsRecordShape.nullable() }),
-    ),
-  }),
-  /** Head words resolved in the 11,000-word library (reverse link). */
-  headWords: z.array(
-    z.object({ id: z.number(), word: z.string(), cefr: z.string() }),
-  ),
-});
-
-const patternDetail = z.object({
-  id: z.string(),
-  pattern: z.string(),
-  cefr: z.string(),
-  category: z.string(),
-  group: z.string(),
-  subcategory: z.string(),
-  collocations: z.string(),
-  meaningsZh: z.string(),
-  definitionEn: z.string(),
-  example1En: z.string(),
-  example1Zh: z.string(),
-  example2En: z.string(),
-  example2Zh: z.string(),
-  tipZh: z.string(),
-  phonics: z.object({
-    uk: z.array(
-      z.object({ text: z.string(), record: phonicsRecordShape.nullable() }),
-    ),
-    us: z.array(
-      z.object({ text: z.string(), record: phonicsRecordShape.nullable() }),
-    ),
-  }),
-  headWords: z.array(
-    z.object({ id: z.number(), word: z.string(), cefr: z.string() }),
-  ),
-});
-
-const progressShape = z.object({
-  status: z.string(),
-  depth: z.string(),
-  ease: z.number(),
-  intervalDays: z.number(),
-  reps: z.number(),
-  lapses: z.number(),
-  correctCount: z.number(),
-  wrongCount: z.number(),
-  starred: z.boolean(),
+  grapheme: z.string(),
   familiarity: z.string().nullable(),
   confidence: z.string().nullable(),
-  storedConfidence: z.string().nullable(),
-  legacySchedule: z.boolean(),
-  scheduleVersion: z.number(),
-  dueAt: z.string().nullable(),
-  lastReviewedAt: z.string().nullable(),
-  mySentence: z.string().nullable(),
+  learned: z.boolean(),
 });
-
-const settingsShape = z.object({
-  dailyNew: z.number(),
-  dailyMinutes: z.number(),
-  reviewCap: z.number(),
-  chunkDaily: z.number(),
-  patternDaily: z.number(),
-  startCefr: z.string(),
-  goalProfile: z.string(),
-  accent: z.enum(["en-GB", "en-US"]),
-  phonicsEnabled: z.boolean(),
-});
-
-const gradeEnum = z.enum(["again", "hard", "good", "easy"]);
-const localDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
-/** Client timezone offset (Date.getTimezoneOffset) for day-boundary due checks. */
-const tzOffsetMinutes = z.number().int().min(-840).max(840).optional();
-
-/** Unified 词库 row: words and chunks share one list skeleton. */
-const libraryItemShape = z.object({
-  kind: z.enum(["word", "chunk", "pattern"]),
-  id: z.string(),
-  title: z.string(),
-  ipaUk: z.string(),
-  ipaUs: z.string(),
-  cefr: z.string(),
-  meaningsZh: z.string(),
-  pattern: z.string(),
-  facet: z.string(),
-  subcategory: z.string(),
-  chunkType: z.string(),
-  /** 搭配句型 / 语法句型 for pattern rows, "" otherwise. */
-  patternGroup: z.string(),
-  variantOfTitle: z.string(),
-  headVerb: z.string(),
-  valueScore: z.number(),
-  depth: z.string(),
-  status: z.string(),
-  familiarity: z.string().nullable(),
-  confidence: z.string().nullable(),
-  storedConfidence: z.string().nullable(),
-  intervalDays: z.number(),
-  legacySchedule: z.boolean(),
-  dueAt: z.string().nullable(),
-  overdue: z.boolean(),
-  due: z.boolean(),
-});
-
-/** Chunk categories in learning-path order (not alphabetical). */
-const CHUNK_CATEGORY_ORDER = [
-  "功能表达",
-  "动词短语",
-  "场景表达",
-  "逻辑连接",
-  "名词词组",
-  "副词词组",
-];
-
-/** 语法句型 categories in learning-path order. 搭配句型 reuses the chunk
- *  taxonomy (CHUNK_CATEGORY_ORDER) for its categories. */
-const PATTERN_CATEGORY_ORDER = [
-  "动词+to do",
-  "动词+doing",
-  "动词+宾语+to do",
-  "动词+宾语+doing",
-  "It句型",
-  "比较句型",
-  "其他句型",
-];
-
-/** Core verbs whose chunks aggregate as a family inside a category. */
-const CORE_VERBS = new Set([
-  "take", "get", "make", "have", "go", "do", "come", "put", "keep",
-  "give", "bring", "set", "look", "turn", "run", "break", "hold",
-  "pay", "see", "work", "bring", "carry", "catch", "draw", "fall",
-  "find", "follow", "leave", "let", "live", "lose", "meet", "move",
-  "pass", "pick", "play", "point", "pull", "reach", "read", "send",
-  "show", "sit", "speak", "stand", "stay", "stop", "talk", "tell",
-  "think", "try", "use", "walk", "watch", "write",
-]);
-
-function chunkHeadVerb(chunk: string): string {
-  const first = chunk.toLowerCase().match(/[a-z']+/)?.[0] ?? "";
-  return CORE_VERBS.has(first) ? first : "";
-}
-
-type WordProgressRow = typeof schema.wordProgress.$inferSelect;
-type ChunkProgressRow = typeof schema.chunkProgress.$inferSelect;
-type PatternProgressRow = typeof schema.patternProgress.$inferSelect;
-type AnyProgressRow = WordProgressRow | ChunkProgressRow | PatternProgressRow;
-
-export type Confidence = "low" | "midLow" | "midHigh" | "high";
-
-/** Stored confidence, or a derivation for legacy rows written before tiers. */
-function confidenceOf(
-  p: AnyProgressRow | undefined | null,
-): Confidence | null {
-  if (!p) return null;
-  if (p.confidence) return p.confidence;
-  if (p.familiarity === "new") return p.status === "learning" ? "low" : "midLow";
-  if (p.familiarity === "known")
-    return p.status === "mastered" || p.status === "known" ? "high" : "midHigh";
-  return null;
-}
-
-const STANDARD_INTERVALS: Record<Confidence, number[]> = {
-  low: [1, 2, 3],
-  midLow: [3, 4, 5],
-  midHigh: [30, 60, 90, 135, 180],
-  high: [60, 120, 180],
-};
-
-/**
- * A pre-P1 schedule whose stored interval/confidence does not match the
- * current confidence model. Rows already written by the current model
- * (scheduleVersion 1), and pre-P1 rows that happen to match it exactly
- * (e.g. 记得 30 天 with stored confidence), are not legacy. Nothing is
- * rewritten on read — alignment is an explicit, confirmed action.
- */
-function isLegacySchedule(p: AnyProgressRow | undefined | null): boolean {
-  if (!p || !p.dueAt || p.scheduleVersion >= 1) return false;
-  const interval = Math.round(p.intervalDays);
-  if (p.familiarity) {
-    if (!p.confidence) return true;
-    return !STANDARD_INTERVALS[p.confidence].includes(interval);
-  }
-  const anyStandard = new Set(Object.values(STANDARD_INTERVALS).flat());
-  return !anyStandard.has(interval);
-}
-
-function progressOut(
-  p: AnyProgressRow | undefined | null,
-): z.infer<typeof progressShape> | null {
-  if (!p) return null;
-  return {
-    status: p.status,
-    depth: "depth" in p ? p.depth : "D2",
-    ease: p.ease,
-    intervalDays: p.intervalDays,
-    reps: p.reps,
-    lapses: p.lapses,
-    correctCount: p.correctCount,
-    wrongCount: p.wrongCount,
-    starred: p.familiarity === "new",
-    familiarity: p.familiarity ?? null,
-    confidence: confidenceOf(p),
-    storedConfidence: p.confidence ?? null,
-    legacySchedule: isLegacySchedule(p),
-    scheduleVersion: p.scheduleVersion,
-    dueAt: p.dueAt ? p.dueAt.toISOString() : null,
-    lastReviewedAt: p.lastReviewedAt ? p.lastReviewedAt.toISOString() : null,
-    mySentence: null,
-  };
-}
-
-async function loadSettings(ctx: Ctx) {
-  const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
-  if (rows[0]) return rows[0];
-  const [inserted] = await db
-    .insert(schema.settings)
-    .values({ id: 1 })
-    .returning();
-  if (!inserted) throw new Error("settings 初始化失败");
-  return inserted;
-}
-
-function settingsOut(s: typeof schema.settings.$inferSelect) {
-  return {
-    dailyNew: s.dailyNew,
-    dailyMinutes: s.dailyMinutes,
-    reviewCap: s.reviewCap,
-    chunkDaily: s.chunkDaily,
-    patternDaily: s.patternDaily,
-    startCefr: s.startCefr,
-    goalProfile: s.goalProfile,
-    accent: s.accent,
-    phonicsEnabled: s.phonicsEnabled !== 0,
-  };
-}
-
-// ---------- confidence-tier scheduling ----------
-//
-// One decision scale, four confidence tiers, each with its own check
-// interval (words and chunks share the rules; existing due dates are never
-// rewritten in bulk — new rules apply from the next decision):
-//   忘了 again  low    0–30%   生词本        1–3 days
-//   模糊 hard   midLow 40–60%  生词本        3–5 days
-//   记得   good   midHigh 70–85% 熟词本·待确认 30 → 60 → 90 → ×1.5 (cap 180)
-//   秒懂 easy   high   90–100% 熟词本·已确认 60 → 120 → ×1.5 (cap 180)
-// Manual 加入生词本 counts as 模糊 (midLow, 3 days). Reaction time is the
-// pre-reveal recall latency only; the client locks it at reveal so the
-// preview the learner sees is the interval actually scheduled.
-
-interface SrsState {
-  ease: number;
-  intervalDays: number;
-  reps: number;
-  lapses: number;
-  wrongCount: number;
-}
-
-const CONFIDENCE_FOR_GRADE: Record<string, Confidence> = {
-  again: "low",
-  hard: "midLow",
-  good: "midHigh",
-  easy: "high",
-};
-
-/** 记得 ladder: first 30, then 60, 90, then ~1.5x growth capped at 180. */
-function goodInterval(prevInterval: number): number {
-  if (prevInterval < 30) return 30;
-  if (prevInterval < 60) return 60;
-  if (prevInterval < 90) return 90;
-  return Math.min(180, Math.round(prevInterval * 1.5));
-}
-
-/** 秒懂 ladder: first 60, a passed 60-day check goes to 120, then ×1.5. */
-function easyInterval(prevInterval: number): number {
-  if (prevInterval < 60) return 60;
-  if (prevInterval < 90) return 120;
-  return Math.min(180, Math.round(prevInterval * 1.5));
-}
-
-function applyGrade(
-  prev: SrsState,
-  grade: z.infer<typeof gradeEnum>,
-  now: Date,
-  responseMs?: number | null,
-  cefr?: string,
-) {
-  let { ease, intervalDays, reps, lapses } = prev;
-  const isNew = reps === 0;
-  const fast = responseMs != null && responseMs <= 6000;
-  const slow = responseMs != null && responseMs >= 25000;
-  const failureHistory = lapses >= 1 || prev.wrongCount >= 2;
-  if (grade === "again") {
-    // 1–3 days: slow / repeated failure / hard (C1+) words pull to 1,
-    // fast or first failure pushes to 3, otherwise 2.
-    let days = 2;
-    if (fast) days += 1;
-    if (slow) days -= 1;
-    if (isNew || (lapses === 0 && prev.wrongCount === 0)) days += 1;
-    if (lapses >= 2 || prev.wrongCount >= 3) days -= 1;
-    if (cefr === "C1" || cefr === "C2") days -= 1;
-    intervalDays = Math.min(3, Math.max(1, days));
-    lapses += isNew ? 0 : 1;
-    ease = Math.max(1.3, ease - 0.2);
-  } else if (grade === "hard") {
-    // 3–5 days: fast 5, slow 3, otherwise 4; failure history pulls down.
-    let days = fast ? 5 : slow ? 3 : 4;
-    if (failureHistory) days -= 1;
-    intervalDays = Math.min(5, Math.max(3, days));
-    ease = Math.max(1.3, ease - 0.15);
-  } else if (grade === "good") {
-    intervalDays = goodInterval(prev.intervalDays);
-    if (fast) ease = Math.min(3.0, ease + 0.05);
-    if (slow) ease = Math.max(1.3, ease - 0.05);
-  } else {
-    intervalDays = easyInterval(prev.intervalDays);
-    ease = Math.min(3.0, ease + 0.15);
-  }
-  reps += 1;
-  const dueAt = new Date(now.getTime() + intervalDays * 24 * 60 * 60 * 1000);
-  const status: "learning" | "review" | "mastered" =
-    grade === "easy" ? "mastered" : grade === "again" ? "learning" : "review";
-  return {
-    ease,
-    intervalDays,
-    reps,
-    lapses,
-    dueAt,
-    status,
-    confidence: CONFIDENCE_FOR_GRADE[grade] ?? ("midLow" as Confidence),
-  };
-}
-
-function intervalLabel(intervalDays: number): string {
-  return `${Math.round(intervalDays)} 天后抽查`;
-}
-
-/**
- * Preview of the next interval for each grade, shown under the decision
- * buttons. fast/slow variants let the client show the exact interval for
- * the locked pre-reveal reaction time; label/intervalDays are the base
- * (mid-speed or unmeasured) variant. Same applyGrade as the real grading,
- * so preview and actual due date always agree.
- */
-function gradePreviews(prev: SrsState, cefr?: string) {
-  const now = new Date();
-  return (["again", "hard", "good", "easy"] as const).map((g) => {
-    const base = applyGrade({ ...prev }, g, now, null, cefr);
-    const fast = applyGrade({ ...prev }, g, now, 2000, cefr);
-    const slow = applyGrade({ ...prev }, g, now, 40000, cefr);
-    return {
-      grade: g,
-      label: intervalLabel(base.intervalDays),
-      fastLabel: intervalLabel(fast.intervalDays),
-      slowLabel: intervalLabel(slow.intervalDays),
-      intervalDays: base.intervalDays,
-      fastIntervalDays: fast.intervalDays,
-      slowIntervalDays: slow.intervalDays,
-      confidence: base.confidence,
-    };
-  });
-}
-
-const gradePreviewShape = z.array(
-  z.object({
-    grade: z.string(),
-    label: z.string(),
-    fastLabel: z.string(),
-    slowLabel: z.string(),
-    intervalDays: z.number(),
-    fastIntervalDays: z.number(),
-    slowIntervalDays: z.number(),
-    confidence: z.string(),
-  }),
-);
-
-function srsStateOf(
-  p: AnyProgressRow | undefined | null,
-): SrsState {
-  return p
-    ? {
-        ease: p.ease,
-        intervalDays: p.intervalDays,
-        reps: p.reps,
-        lapses: p.lapses,
-        wrongCount: p.wrongCount,
-      }
-    : { ease: 2.5, intervalDays: 0, reps: 0, lapses: 0, wrongCount: 0 };
-}
-
-// ---------- due determination (single source of truth) ----------
-//
-// Day-granularity SRS: an item is due when it is scheduled (graded at
-// least once, or in 熟词本 awaiting its check) and its check date falls
-// before the start of the learner's tomorrow. Home counts, review /
-// chunk / pattern queues, library due groups and the 7-day forecast all
-// use isDue/isScheduled with the same dueBefore boundary, so the numbers
-// can never disagree. Removing an item from its book keeps the scheduled
-// check (familiarity null, dueAt kept) — it still enters the queue on
-// its date, and list rows show 未标记 + 抽查日 for that state.
-
-function dayStartUtc(dateStr: string, tzOffset = 0): Date {
-  return new Date(Date.parse(`${dateStr}T00:00:00Z`) + tzOffset * 60000);
-}
-
-/** Start of the learner's tomorrow; due = scheduled with dueAt before it. */
-function dueBeforeFor(localDateStr?: string, tzOffset?: number): Date {
-  if (!localDateStr) return new Date();
-  return dayStartUtc(shiftDate(localDateStr, 1), tzOffset ?? 0);
-}
-
-function isScheduled(p: AnyProgressRow | undefined | null): boolean {
-  return Boolean(
-    p &&
-      p.status !== "known" &&
-      (p.reps > 0 || p.familiarity === "known") &&
-      p.dueAt,
-  );
-}
-
-function isDue(
-  p: AnyProgressRow | undefined | null,
-  dueBefore: Date,
-): boolean {
-  return Boolean(isScheduled(p) && p?.dueAt && p.dueAt < dueBefore);
-}
-
-function isOverdue(
-  p: AnyProgressRow | undefined | null,
-  localDateStr?: string,
-  tzOffset?: number,
-): boolean {
-  if (!isScheduled(p) || !p?.dueAt) return false;
-  const todayStart = localDateStr
-    ? dayStartUtc(localDateStr, tzOffset ?? 0)
-    : new Date();
-  return p.dueAt < todayStart;
-}
-
-export type LogEventType =
-  | "first"
-  | "check"
-  | "requeue"
-  | "practice"
-  | "manual"
-  | "quiz"
-  | "diagnostic";
-
-/** Semantic event for a grading: formal check only when the item was due. */
-function gradeEventType(
-  prev: AnyProgressRow | undefined | null,
-  dueBefore: Date,
-  requeue?: boolean,
-): LogEventType {
-  if (requeue) return "requeue";
-  if (prev && isDue(prev, dueBefore)) return "check";
-  if (!prev || (prev.reps === 0 && prev.familiarity !== "known"))
-    return "first";
-  return "practice";
-}
-
-async function saveSentence(
-  ctx: Ctx,
-  kind: "word" | "chunk" | "pattern",
-  itemId: string,
-  sentence?: string,
-): Promise<void> {
-  const text = sentence?.trim().slice(0, 500);
-  if (!text) return;
-  const db = ctx.db<typeof schema>();
-  const existing = await db
-    .select()
-    .from(schema.userSentences)
-    .where(
-      and(
-        eq(schema.userSentences.kind, kind),
-        eq(schema.userSentences.itemId, itemId),
-      ),
-    );
-  if (existing[0]) {
-    await db
-      .update(schema.userSentences)
-      .set({ sentence: text, updatedAt: new Date() })
-      .where(
-        and(
-          eq(schema.userSentences.kind, kind),
-          eq(schema.userSentences.itemId, itemId),
-        ),
-      );
-  } else {
-    await db
-      .insert(schema.userSentences)
-      .values({ kind, itemId, sentence: text, updatedAt: new Date() });
-  }
-}
-
-async function sentenceMap(
-  ctx: Ctx,
-  kind: "word" | "chunk" | "pattern",
-): Promise<Map<string, string>> {
-  const db = ctx.db<typeof schema>();
-  const rows = await db
-    .select()
-    .from(schema.userSentences)
-    .where(eq(schema.userSentences.kind, kind));
-  return new Map(rows.map((r) => [r.itemId, r.sentence]));
-}
-
-function withSentence<T extends { mySentence: string | null }>(
-  progress: T | null,
-  sentence: string | undefined,
-): T | null {
-  if (!progress) return progress;
-  return { ...progress, mySentence: sentence ?? null };
-}
-
-// ---------- word enrichment: family / syn-ant links / related chunks ----------
-
-interface WordIndex {
-  byName: Map<string, Word>;
-  chunksByToken: Map<string, Chunk[]>;
-  patternsByToken: Map<string, SentencePattern[]>;
-}
-
-/** Slot / function tokens never count as a pattern's head word. */
-const HEAD_SKIP = new Set([
-  "something", "somebody", "someone", "doing", "do", "adj", "a", "b",
-  "one's", "oneself", "be", "is", "are", "was", "were", "it", "there",
-  "the", "an", "to", "of", "for", "with", "on", "in", "at", "by", "from",
-  "as", "that", "than",
-]);
-
-function phraseTokens(phrase: string): string[] {
-  return phrase
-    .toLowerCase()
-    .split(/[^a-z'-]+/)
-    .filter((tok) => tok.length >= 2);
-}
-
-let wordIndexCache: Promise<WordIndex> | null = null;
-
-function wordIndex(): Promise<WordIndex> {
-  if (!wordIndexCache) {
-    wordIndexCache = dataset().then(({ words, chunks, patterns }) => {
-      const byName = new Map<string, Word>();
-      for (const w of words) {
-        const key = w.word.toLowerCase();
-        if (!byName.has(key)) byName.set(key, w);
-      }
-      const chunksByToken = new Map<string, Chunk[]>();
-      for (const c of chunks) {
-        const tokens = new Set(
-          `${c.chunk} ${c.pattern}`
-            .toLowerCase()
-            .split(/[^a-z'-]+/)
-            .filter((t) => t.length >= 2),
-        );
-        for (const t of tokens) {
-          const list = chunksByToken.get(t) ?? [];
-          list.push(c);
-          chunksByToken.set(t, list);
-        }
-      }
-      const patternsByToken = new Map<string, SentencePattern[]>();
-      for (const pat of patterns) {
-        for (const tok of new Set(phraseTokens(pat.pattern))) {
-          const list = patternsByToken.get(tok) ?? [];
-          list.push(pat);
-          patternsByToken.set(tok, list);
-        }
-      }
-      return { byName, chunksByToken, patternsByToken };
-    });
-  }
-  return wordIndexCache;
-}
-
-/** Attach resolved word-family links, syn/ant links and related chunks. */
-async function enrichWord(word: Word): Promise<z.infer<typeof wordDetail>> {
-  const { byName, chunksByToken, patternsByToken } = await wordIndex();
-  const { phonicsByWordId } = await dataset();
-  const familyWords: z.infer<typeof wordDetail>["familyWords"] = [];
-  for (const part of word.wordFamily.split(";")) {
-    const m = part.trim().match(/^([A-Za-z][A-Za-z' -]*?)(?:\s*\(([^)]+)\))?$/);
-    if (!m) continue;
-    const name = (m[1] ?? "").trim();
-    const linked = byName.get(name.toLowerCase());
-    if (!linked || linked.id === word.id) continue;
-    if (familyWords.some((f) => f.id === linked.id)) continue;
-    familyWords.push({
-      id: linked.id,
-      word: linked.word,
-      pos: (m[2] ?? "").trim(),
-      cefr: linked.cefr,
-      topic: linked.topic,
-      valueScore: linked.valueScore,
-      meaningsZh: linked.meaningsZh,
-    });
-  }
-  const resolveList = (raw: string) =>
-    raw
-      .split(/[,;]/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .flatMap((name) => {
-        const linked = byName.get(name.toLowerCase());
-        return linked && linked.id !== word.id
-          ? [{ id: linked.id, word: linked.word, cefr: linked.cefr }]
-          : [];
-      })
-      .slice(0, 8);
-  const related = (chunksByToken.get(word.word.toLowerCase()) ?? [])
-    .slice()
-    .sort((a, b) => {
-      const score = (c: Chunk) =>
-        (c.chunk.toLowerCase().startsWith(word.word.toLowerCase()) ? 0 : 1) +
-        cefrIndex(c.cefr) / 10;
-      return score(a) - score(b);
-    })
-    .slice(0, 6)
-    .map((c) => ({
-      id: c.id,
-      chunk: c.chunk,
-      pattern: c.pattern,
-      meaningsZh: displayChunkMeanings(c.meaningsZh),
-      cefr: c.cefr,
-      category: c.category,
-      chunkType: c.chunkType,
-    }));
-  // Patterns headed by this word first (agree -> agree with / agree on
-  // something [搭配句型], agree to do [语法句型]), then patterns merely
-  // containing it. Cap each group separately so the 300 搭配 never crowd
-  // out the 100 语法 (and vice versa) in the word-detail tab.
-  const patternScore = (pat: SentencePattern) =>
-    (phraseTokens(pat.pattern).find((tok) => !HEAD_SKIP.has(tok)) ===
-    word.word.toLowerCase()
-      ? 0
-      : 1) +
-    cefrIndex(pat.cefr) / 10;
-  const sortedPatterns = (patternsByToken.get(word.word.toLowerCase()) ?? [])
-    .slice()
-    .sort(
-      (a, b) =>
-        patternScore(a) - patternScore(b) ||
-        a.pattern.localeCompare(b.pattern),
-    );
-  const relatedPatterns = [
-    ...sortedPatterns.filter((pat) => pat.group === "搭配句型").slice(0, 5),
-    ...sortedPatterns.filter((pat) => pat.group === "语法句型").slice(0, 5),
-  ]
-    .sort(
-      (a, b) =>
-        patternScore(a) - patternScore(b) ||
-        a.pattern.localeCompare(b.pattern),
-    )
-    .map((pat) => ({
-      id: pat.id,
-      pattern: pat.pattern,
-      meaningsZh: displayChunkMeanings(pat.meaningsZh),
-      cefr: pat.cefr,
-      category: pat.category,
-      group: pat.group,
-      subcategory: pat.subcategory,
-    }));
-  return {
-    ...word,
-    phonics: phonicsByWordId.get(word.id) ?? {
-      uk: EMPTY_PHONICS,
-      us: EMPTY_PHONICS,
-    },
-    familyWords,
-    synonymsResolved: resolveList(word.synonyms),
-    antonymsResolved: resolveList(word.antonyms),
-    relatedChunks: related,
-    relatedPatterns,
-  };
-}
-
-/**
- * Head words of a chunk/pattern phrase, resolved in the word library for
- * the reverse link (keep an eye out for something -> keep, eye). Slot and
- * function tokens are skipped; at most two, in phrase order.
- */
-async function headWordsOf(
-  phrase: string,
-): Promise<{ id: number; word: string; cefr: string }[]> {
-  const { byName } = await wordIndex();
-  const out: { id: number; word: string; cefr: string }[] = [];
-  for (const tok of phraseTokens(phrase)) {
-    if (HEAD_SKIP.has(tok)) continue;
-    const linked = byName.get(tok);
-    if (!linked || out.some((h) => h.id === linked.id)) continue;
-    out.push({ id: linked.id, word: linked.word, cefr: linked.cefr });
-    if (out.length >= 2) break;
-  }
-  return out;
-}
-
-/**
- * Chunk meanings carry inconsistent POS prefixes in the source library
- * (phr. 754 / n. 86 / adv. 75 / none 184). The data keeps the original for
- * traceability; every display surface strips the prefix and shows the
- * chunk type instead, so 句型框/社交套话 never read as "phr. …".
- */
-function displayChunkMeanings(meaningsZh: string): string {
-  return meaningsZh
-    .split("|")
-    .map((sense) => sense.trim().replace(/^(phr|n|adv|prep|adj|v)\.\s+/, ""))
-    .join(" | ");
-}
-
-/** Chunk detail with phonics parts and main/variant cross-links attached. */
-async function chunkOut(
-  chunk: Chunk,
-): Promise<z.infer<typeof chunkDetail>> {
-  const { phonicsByChunkId, chunks, chunkById } = await dataset();
-  const variants: z.infer<typeof chunkDetail>["variants"] = [];
-  if (chunk.variantOf) {
-    const main = chunkById.get(chunk.variantOf);
-    if (main) {
-      variants.push({
-        id: main.id,
-        chunk: main.chunk,
-        pattern: main.pattern,
-        meaningsZh: displayChunkMeanings(main.meaningsZh),
-        cefr: main.cefr,
-        relation: "main",
-      });
-    }
-  }
-  for (const c of chunks) {
-    if (c.variantOf === chunk.id) {
-      variants.push({
-        id: c.id,
-        chunk: c.chunk,
-        pattern: c.pattern,
-        meaningsZh: displayChunkMeanings(c.meaningsZh),
-        cefr: c.cefr,
-        relation: "variant",
-      });
-    }
-  }
-  return {
-    ...chunk,
-    meaningsZh: displayChunkMeanings(chunk.meaningsZh),
-    variants,
-    phonics: phonicsByChunkId.get(chunk.id) ?? { uk: [], us: [] },
-    headWords: await headWordsOf(chunk.chunk),
-  };
-}
-
-/** Sentence-pattern detail with phonics parts and head-word links. */
-async function patternOut(
-  pattern: SentencePattern,
-): Promise<z.infer<typeof patternDetail>> {
-  const { phonicsByPatternId } = await dataset();
-  return {
-    ...pattern,
-    meaningsZh: displayChunkMeanings(pattern.meaningsZh),
-    phonics: phonicsByPatternId.get(pattern.id) ?? { uk: [], us: [] },
-    headWords: await headWordsOf(pattern.pattern),
-  };
-}
-
-// ---------- date helpers (localDate strings from the client) ----------
-
-function shiftDate(dateStr: string, days: number): string {
-  const d = new Date(`${dateStr}T00:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + days);
-  return d.toISOString().slice(0, 10);
-}
-
-function streakFrom(dates: Set<string>, today: string): number {
-  let cursor = dates.has(today) ? today : shiftDate(today, -1);
-  let streak = 0;
-  while (dates.has(cursor)) {
-    streak += 1;
-    cursor = shiftDate(cursor, -1);
-  }
-  return streak;
-}
-
-async function todayCounts(ctx: Ctx, today: string) {
-  const db = ctx.db<typeof schema>();
-  const rows = await db
-    .select()
-    .from(schema.reviewLog)
-    .where(eq(schema.reviewLog.localDate, today));
-  // Distinct items per category: a same-session requeue （同组巩固） is a
-  // second grade on the same item and must not inflate today's counts.
-  const newWords = new Set<string>();
-  const reviewWords = new Set<string>();
-  const chunkItems = new Set<string>();
-  const patternItems = new Set<string>();
-  let quiz = 0;
-  let quizCorrect = 0;
-  for (const r of rows) {
-    if (r.eventType === "manual" || r.eventType === "diagnostic") continue;
-    if (r.mode === "learn" && r.kind === "word") newWords.add(r.itemId);
-    else if (r.mode === "review") reviewWords.add(r.itemId);
-    else if (r.mode === "chunk") chunkItems.add(r.itemId);
-    else if (r.mode === "pattern") patternItems.add(r.itemId);
-    else if (r.mode.startsWith("quiz")) {
-      quiz += 1;
-      if (r.correct === 1) quizCorrect += 1;
-    }
-  }
-  return {
-    newLearned: newWords.size,
-    reviews: reviewWords.size,
-    chunks: chunkItems.size,
-    patterns: patternItems.size,
-    quiz,
-    quizCorrect,
-  };
-}
-
-/**
- * Daily chunk/pattern allowance (P1 closure): due checks always come
- * first and may exceed the daily target when there is a backlog; new
- * items only fill what is left of today's target after today's
- * practice and the due queue. `extra` is the explicit 加练一组 entry
- * (one more group beyond the target); an explicit `limit` caps the
- * whole group. Daily setting 0 means due-only unless extra is chosen.
- */
-function dailyAllowance(
-  dailySetting: number,
-  todayDone: number,
-  dueCount: number,
-  extra: boolean,
-  limit?: number,
-): { dueCap: number; freshAllowance: number; dailyRemaining: number } {
-  const dailyRemaining = Math.max(0, dailySetting - todayDone);
-  if (limit !== undefined) {
-    return {
-      dueCap: limit,
-      freshAllowance: Math.max(0, limit - Math.min(dueCount, limit)),
-      dailyRemaining,
-    };
-  }
-  if (extra) {
-    return {
-      dueCap: dueCount,
-      freshAllowance: dailySetting > 0 ? dailySetting : 5,
-      dailyRemaining,
-    };
-  }
-  return {
-    dueCap: dueCount,
-    freshAllowance: Math.max(0, dailySetting - todayDone - dueCount),
-    dailyRemaining,
-  };
-}
-
-/**
- * New-word candidates. A word is still "new" when it has no progress row, or
- * when its row is only a 生词本 mark / depth choice (reps 0, no due date) —
- * marking a word as 生词 must never bury it from the queue. Unlearned 生词本
- * words come first, then the CEFR-layer + value-score queue.
- */
-function newWordCandidates(
-  words: Word[],
-  progress: Map<number, WordProgressRow>,
-  startCefr: string,
-  goalProfile: string,
-): Word[] {
-  const startIdx = cefrIndex(startCefr);
-  const boost = new Set(GOAL_TOPIC_BOOST[goalProfile] ?? []);
-  const isUnlearned = (w: Word) => {
-    const p = progress.get(w.id);
-    // reps 0 = never graded. A manual 生词本 mark carries a 3-day check
-    // date but must still be learned first, so dueAt does not exclude it;
-    // 熟词本 words are the only reps-0 rows kept out of the new queue.
-    return !p || (p.reps === 0 && p.familiarity !== "known");
-  };
-  return words
-    .filter((w) => isUnlearned(w) && (progress.get(w.id)?.familiarity === "new" || cefrIndex(w.cefr) >= startIdx))
-    .sort((a, b) => {
-      const aBook = progress.get(a.id)?.familiarity === "new" ? 0 : 1;
-      const bBook = progress.get(b.id)?.familiarity === "new" ? 0 : 1;
-      if (aBook !== bBook) return aBook - bBook;
-      const layer = cefrIndex(a.cefr) - cefrIndex(b.cefr);
-      if (layer !== 0) return layer;
-      const score = (w: Word) => w.valueScore + (boost.has(w.topic) ? 2 : 0);
-      return score(b) - score(a) || a.queueNo - b.queueNo;
-    });
-}
-
-/** Familiarity transition shared by grading and manual marking. */
-function familiarityForGrade(grade: string): "new" | "known" {
-  return grade === "again" || grade === "hard" ? "new" : "known";
-}
-
-interface ManualState {
-  status: "learning" | "review" | "mastered" | "known";
-  intervalDays: number;
-  reps: number;
-  starred: number;
-  familiarity: "new" | "known" | null;
-  confidence: Confidence | null;
-  dueAt: Date | null;
-  scheduleVersion: number;
-  firstLearnedAt: Date | null;
-}
-
-/**
- * Manual marks write the same confidence tiers as grading — the detail
- * page's bottom four grades map here: unknown = 忘了 (low, 1–3 days),
- * unsure = 模糊 (midLow, 3–5 days), known = 记得 (midHigh, 30-day
- * ladder), master = 秒懂 (high, 60-day ladder). Boundary rules (P1):
- *  - tapping the current tier again extends the schedule from today
- *    (next ladder step / at least the current interval);
- *  - upgrading never shortens the existing check date （秒懂 cannot
- *    cut a long interval back to 60 days);
- *  - downgrading never postpones the existing check date.
- * Removing a mark (unstar/unmark) never moves the scheduled check and
- * keeps scheduleVersion, so a legacy schedule stays labelled legacy.
- */
-const CONFIDENCE_RANK: Record<Confidence, number> = {
-  low: 0,
-  midLow: 1,
-  midHigh: 2,
-  high: 3,
-};
-
-function applyManualMark(
-  base: ManualState & { ease: number; lapses: number; wrongCount: number },
-  action: "star" | "unstar" | "known" | "master" | "unmark" | "unknown" | "unsure",
-  now: Date,
-  cefr?: string,
-): void {
-  const day = 24 * 60 * 60 * 1000;
-  if (action === "unstar" || action === "unmark") {
-    base.familiarity = null;
-    base.starred = 0;
-    base.confidence = null;
-    if (base.status === "mastered" || base.status === "known") base.status = "review";
-    // dueAt / intervalDays / scheduleVersion deliberately unchanged.
-    return;
-  }
-  const targetConfidence: Confidence =
-    action === "unknown"
-      ? "low"
-      : action === "unsure" || action === "star"
-        ? "midLow"
-        : action === "known"
-          ? "midHigh"
-          : "high";
-  const prevConfidence = base.confidence;
-  const prevInterval = base.intervalDays;
-  const prevDueAt = base.dueAt;
-  let targetInterval: number;
-  if (action === "unknown" || action === "unsure") {
-    targetInterval = applyGrade(
-      {
-        ease: base.ease,
-        intervalDays: base.intervalDays,
-        reps: base.reps,
-        lapses: base.lapses,
-        wrongCount: base.wrongCount,
-      },
-      action === "unknown" ? "again" : "hard",
-      now,
-      null,
-      cefr,
-    ).intervalDays;
-  } else if (action === "star") {
-    targetInterval = 3;
-  } else if (action === "known") {
-    targetInterval = goodInterval(prevInterval);
-  } else {
-    targetInterval = easyInterval(prevInterval);
-  }
-  let dueAt = new Date(now.getTime() + targetInterval * day);
-  const prevRank = prevConfidence ? CONFIDENCE_RANK[prevConfidence] : null;
-  const targetRank = CONFIDENCE_RANK[targetConfidence];
-  if (prevDueAt && prevRank !== null) {
-    if (targetRank >= prevRank) {
-      // Same tier （延排期） or upgrade: never move the check earlier,
-      // and same-tier keeps at least the current interval length.
-      if (targetRank === prevRank) {
-        dueAt = new Date(
-          Math.max(dueAt.getTime(), now.getTime() + prevInterval * day),
-        );
-      }
-      if (prevDueAt > dueAt) dueAt = prevDueAt;
-    } else if (prevDueAt > now && prevDueAt < dueAt) {
-      // Downgrade: keep the sooner existing check date.
-      dueAt = prevDueAt;
-    }
-  }
-  base.familiarity = targetRank <= 1 ? "new" : "known";
-  base.starred = base.familiarity === "new" ? 1 : 0;
-  base.confidence = targetConfidence;
-  base.status =
-    action === "master"
-      ? "mastered"
-      : action === "unknown"
-        ? "learning"
-        : base.reps > 0 || base.familiarity === "known"
-          ? "review"
-          : "learning";
-  base.dueAt = dueAt;
-  base.intervalDays = Math.max(
-    1,
-    Math.ceil((dueAt.getTime() - now.getTime()) / day),
-  );
-  base.scheduleVersion = 1;
-  if (base.familiarity === "known") {
-    base.firstLearnedAt = base.firstLearnedAt ?? now;
-  }
-}
-
-/**
- * Exact manual-transition previews for the detail page's four tiles,
- * simulated with applyManualMark so the days shown (including
- * current-tier extension and downgrade caps) are the days scheduled.
- */
-function manualPreviews(
-  prev: AnyProgressRow | undefined | null,
-  cefr?: string,
-) {
-  const now = new Date();
-  const actions = [
-    ["again", "unknown"],
-    ["hard", "unsure"],
-    ["good", "known"],
-    ["easy", "master"],
-  ] as const;
-  return actions.map(([grade, action]) => {
-    const base: ManualState & { ease: number; lapses: number; wrongCount: number } = {
-      status: prev?.status ?? "learning",
-      intervalDays: prev?.intervalDays ?? 0,
-      reps: prev?.reps ?? 0,
-      starred: prev?.starred ?? 0,
-      familiarity: prev?.familiarity ?? null,
-      confidence: confidenceOf(prev),
-      dueAt: prev?.dueAt ?? null,
-      scheduleVersion: prev?.scheduleVersion ?? 0,
-      firstLearnedAt: prev?.firstLearnedAt ?? null,
-      ease: prev?.ease ?? 2.5,
-      lapses: prev?.lapses ?? 0,
-      wrongCount: prev?.wrongCount ?? 0,
-    };
-    applyManualMark(base, action, now, cefr);
-    const label = intervalLabel(base.intervalDays);
-    return {
-      grade,
-      label,
-      fastLabel: label,
-      slowLabel: label,
-      intervalDays: base.intervalDays,
-      fastIntervalDays: base.intervalDays,
-      slowIntervalDays: base.intervalDays,
-      confidence: base.confidence ?? "midLow",
-    };
-  });
-}
-
-const shuffle = <T,>(arr: T[]): T[] => {
-  const a = [...arr];
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    const tmp = a[i] as T;
-    a[i] = a[j] as T;
-    a[j] = tmp;
-  }
-  return a;
-};
-
-type ReviewLogRow = typeof schema.reviewLog.$inferSelect;
-
-/**
- * Formal checks only — the single口径 shared by stats and the weekly
- * review. New rows carry eventType; legacy rows are inferred from the
- * previous scheduling event's due date, which excludes first learning,
- * same-session requeues, early practice, manual marks, diagnostics and
- * quizzes. Passing means 记得/秒懂； 模糊 does not pass.
- */
-function formalCheckRows(log: ReviewLogRow[], tzOffsetMinutes: number): ReviewLogRow[] {
-  const formalCheckIds = new Set<number>();
-  const prevDueByItem = new Map<string, number>();
-  const chronological = [...log].sort(
-    (a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id - b.id,
-  );
-  for (const r of chronological) {
-    const key = `${r.kind}:${r.itemId}`;
-    const isGrade =
-      (r.mode === "review" || r.mode === "chunk" || r.mode === "pattern") &&
-      ["again", "hard", "good", "easy"].includes(r.grade);
-    if (isGrade) {
-      if (r.eventType) {
-        if (r.eventType === "check") formalCheckIds.add(r.id);
-      } else {
-        const prevDue = prevDueByItem.get(key);
-        const dayEnd = dayStartUtc(shiftDate(r.localDate, 1), tzOffsetMinutes).getTime();
-        if (prevDue != null && prevDue < dayEnd && (r.prevIntervalDays ?? 0) > 0) {
-          formalCheckIds.add(r.id);
-        }
-      }
-    }
-    const schedules =
-      (r.intervalDays ?? 0) > 0 &&
-      !["unstar", "unmark", "reset", "depth"].includes(r.grade) &&
-      !(r.mode.startsWith("quiz") && r.correct === 1);
-    if (schedules) {
-      prevDueByItem.set(
-        key,
-        r.createdAt.getTime() + (r.intervalDays ?? 0) * 24 * 60 * 60 * 1000,
-      );
-    }
-  }
-  return log.filter(
-    (r) =>
-      formalCheckIds.has(r.id) &&
-      r.prevConfidence != null &&
-      ["again", "hard", "good", "easy"].includes(r.grade),
-  );
-}
-
-
-interface LegacyPlanEntry {
-  kind: "word" | "chunk" | "pattern";
-  itemId: string;
-  title: string;
-  row: AnyProgressRow;
-  confidence: Confidence;
-  alignedFamiliarity: "new" | "known" | null;
-  alignedIntervalDays: number;
-  alignedDueAt: Date;
-}
-
-/**
- * One-time legacy alignment plan (never applied silently): each legacy
- * row keeps its original decision date (lastReviewedAt, else
- * dueAt - interval) and only the interval is re-expressed in the
- * current confidence model — e.g. 熟词本 2 天 -> 记得 30 天，
- * 已确认 45 天 -> 秒懂 60 天. Familiarity follows the stored/effective
- * confidence; rows removed from their book stay removed.
- */
-async function legacyAlignmentPlan(ctx: Ctx): Promise<LegacyPlanEntry[]> {
-  const db = ctx.db<typeof schema>();
-  const { wordById, chunkById, patternById } = await dataset();
-  const day = 24 * 60 * 60 * 1000;
-  const entries: LegacyPlanEntry[] = [];
-  const add = (
-    kind: LegacyPlanEntry["kind"],
-    itemId: string,
-    title: string,
-    row: AnyProgressRow,
-    cefr?: string,
-  ) => {
-    if (!isLegacySchedule(row) || !row.dueAt) return;
-    const confidence: Confidence =
-      confidenceOf(row) ??
-      (row.intervalDays >= 30 ? "high" : row.intervalDays >= 3 ? "midLow" : "low");
-    const prevInterval = Math.round(row.intervalDays);
-    let alignedIntervalDays: number;
-    if (STANDARD_INTERVALS[confidence].includes(prevInterval)) {
-      alignedIntervalDays = prevInterval;
-    } else if (confidence === "low" || confidence === "midLow") {
-      alignedIntervalDays = applyGrade(
-        srsStateOf(row),
-        confidence === "low" ? "again" : "hard",
-        new Date(),
-        null,
-        cefr,
-      ).intervalDays;
-    } else {
-      alignedIntervalDays =
-        STANDARD_INTERVALS[confidence].find((n) => n >= prevInterval) ??
-        STANDARD_INTERVALS[confidence][STANDARD_INTERVALS[confidence].length - 1] ??
-        prevInterval;
-    }
-    const decisionAt =
-      row.lastReviewedAt ??
-      new Date(row.dueAt.getTime() - prevInterval * day);
-    entries.push({
-      kind,
-      itemId,
-      title,
-      row,
-      confidence,
-      alignedFamiliarity: row.familiarity
-        ? confidence === "low" || confidence === "midLow"
-          ? "new"
-          : "known"
-        : null,
-      alignedIntervalDays,
-      alignedDueAt: new Date(decisionAt.getTime() + alignedIntervalDays * day),
-    });
-  };
-  for (const row of await db.select().from(schema.wordProgress)) {
-    const w = wordById.get(row.wordId);
-    if (w) add("word", String(row.wordId), w.word, row, w.cefr);
-  }
-  for (const row of await db.select().from(schema.chunkProgress)) {
-    const c = chunkById.get(row.chunkId);
-    if (c) add("chunk", row.chunkId, c.chunk, row, c.cefr);
-  }
-  for (const row of await db.select().from(schema.patternProgress)) {
-    const pat = patternById.get(row.patternId);
-    if (pat) add("pattern", row.patternId, pat.pattern, row, pat.cefr);
-  }
-  return entries.sort(
-    (a, b) => (a.row.dueAt?.getTime() ?? 0) - (b.row.dueAt?.getTime() ?? 0),
-  );
-}
 
 export const Actions = {
   getHome: defineAction({
@@ -1455,6 +399,17 @@ export const Actions = {
       chunkDailyRemaining: z.number(),
       patternDailyRemaining: z.number(),
       legacyScheduleTotal: z.number(),
+      // 复习日历：未来 30 天到期（今天含逾期，与到期队列同一判定），
+      // 按词/词块/句型拆分；点某天的清单走 getDueDay。
+      forecast30: z.array(
+        z.object({
+          date: z.string(),
+          due: z.number(),
+          words: z.number(),
+          chunks: z.number(),
+          patterns: z.number(),
+        }),
+      ),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -1578,13 +533,34 @@ export const Actions = {
           wp.filter(isLegacySchedule).length +
           cp.filter(isLegacySchedule).length +
           pp.filter(isLegacySchedule).length,
+        forecast30: Array.from({ length: 30 }, (_, i) => {
+          const date = shiftDate(args.localDate, i);
+          const tz = args.tzOffsetMinutes ?? 0;
+          const inBucket = (p: AnyProgressRow) => {
+            if (!isScheduled(p) || !p.dueAt) return false;
+            const dueLocalDate = new Date(p.dueAt.getTime() - tz * 60000)
+              .toISOString()
+              .slice(0, 10);
+            return i === 0 ? dueLocalDate <= date : dueLocalDate === date;
+          };
+          const wordsDue = wp.filter(inBucket).length;
+          const chunksDue = cp.filter(inBucket).length;
+          const patternsDue = pp.filter(inBucket).length;
+          return {
+            date,
+            due: wordsDue + chunksDue + patternsDue,
+            words: wordsDue,
+            chunks: chunksDue,
+            patterns: patternsDue,
+          };
+        }),
       };
     },
   }),
 
   updateSettings: defineAction({
     description:
-      "更新学习设置：每日新词数、每日分钟、每组复习数（复习上限，单次复习取到期词的上限，改后下一组立即生效）、每日词块数、每日句型数、起始 CEFR 层、目标画像、主攻口音（en-GB 英音 / en-US 美音）与自然拼读拆分开关。",
+      "更新学习设置：每日新词数、每日分钟、每组复习数（复习上限，单次复习取到期词的上限，改后下一组立即生效）、每日词块数、每日句型数、起始 CEFR 层、目标画像、主攻口音（en-GB 英音 / en-US 美音）、自然拼读拆分开关、五步闭环学习强度（auto 按深度或固定 D1/D2/D3）读步开关与学步自动朗读开关（默认开）。",
     request: z.object({
       dailyNew: z.number().int().min(1).max(60).optional(),
       dailyMinutes: z.number().int().min(5).max(300).optional(),
@@ -1595,18 +571,28 @@ export const Actions = {
       goalProfile: z.enum(["未定", "备考", "职场", "口语", "学术"]).optional(),
       accent: z.enum(["en-GB", "en-US"]).optional(),
       phonicsEnabled: z.boolean().optional(),
+      currentCourseId: z.string().max(80).nullable().optional(),
+      learningIntensity: z.enum(["auto", "D1", "D2", "D3"]).optional(),
+      readStepEnabled: z.boolean().optional(),
+      autoReadEnabled: z.boolean().optional(),
     }),
     response: z.object({ settings: settingsShape }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await loadSettings(ctx);
-      const { phonicsEnabled, ...rest } = args;
+      const { phonicsEnabled, readStepEnabled, autoReadEnabled, ...rest } = args;
       const [updated] = await db
         .update(schema.settings)
         .set({
           ...rest,
           ...(phonicsEnabled !== undefined
             ? { phonicsEnabled: phonicsEnabled ? 1 : 0 }
+            : {}),
+          ...(readStepEnabled !== undefined
+            ? { readStepEnabled: readStepEnabled ? 1 : 0 }
+            : {}),
+          ...(autoReadEnabled !== undefined
+            ? { autoReadEnabled: autoReadEnabled ? 1 : 0 }
             : {}),
           updatedAt: new Date(),
         })
@@ -1619,10 +605,12 @@ export const Actions = {
 
   getStudyQueue: defineAction({
     description:
-      "取一组学习卡：mode=new 按起始层与价值分（叠加目标画像主题权重）取未学新词；mode=review 按到期时间取到期词。",
+      "取一组学习卡：mode=new 按起始层与价值分（叠加目标画像主题权重）取未学新词；mode=review 按到期时间取到期词。传 courseId 时新词按课程引用顺序取未学（每日量用课程级），复习默认仍全局到期优先，onlyCourse=true 时只看本课到期。",
     request: z.object({
       mode: z.enum(["new", "review"]),
       limit: z.number().int().min(1).max(400).optional(),
+      courseId: z.string().max(80).optional(),
+      onlyCourse: z.boolean().optional(),
       localDate,
       tzOffsetMinutes,
     }),
@@ -1655,7 +643,32 @@ export const Actions = {
       const newRemainingToday = Math.max(0, settings.dailyNew - today.newLearned);
       const { wordById } = await dataset();
       let picked: Word[] = [];
-      if (args.mode === "review") {
+      let dueTotal = due.length;
+      if (args.courseId) {
+        const course = await getCourseRow(ctx, args.courseId);
+        const refs = await courseRefs(ctx, course);
+        const wordRefs = refs.filter((r) => r.kind === "word");
+        if (args.mode === "review") {
+          const inCourse = new Set(wordRefs.map((r) => Number(r.itemId)));
+          const scoped = args.onlyCourse ? due.filter((p) => inCourse.has(p.wordId)) : due;
+          dueTotal = scoped.length;
+          const limit = args.limit ?? settings.reviewCap;
+          picked = scoped
+            .slice(0, limit)
+            .map((p) => wordById.get(p.wordId))
+            .filter((w): w is Word => Boolean(w));
+        } else {
+          const limit = args.limit ?? course.dailyAmount;
+          picked = wordRefs
+            .filter((r) => {
+              const prog = byId.get(Number(r.itemId));
+              return !prog || (prog.reps === 0 && prog.familiarity !== "known");
+            })
+            .slice(0, limit)
+            .map((r) => wordById.get(Number(r.itemId)))
+            .filter((w): w is Word => Boolean(w));
+        }
+      } else if (args.mode === "review") {
         const limit = args.limit ?? settings.reviewCap;
         picked = due
           .slice(0, limit)
@@ -1683,7 +696,7 @@ export const Actions = {
             };
           }),
         ),
-        dueTotal: due.length,
+        dueTotal,
         newRemainingToday,
       };
     },
@@ -1710,84 +723,20 @@ export const Actions = {
       gradePreviews: gradePreviewShape,
     }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const { wordById } = await dataset();
-      const word = wordById.get(args.wordId);
-      if (!word) throw new Error("词库中没有这个词");
-      const existing = await db
-        .select()
-        .from(schema.wordProgress)
-        .where(eq(schema.wordProgress.wordId, args.wordId));
-      const prev = existing[0];
-      const now = new Date();
-      const srs = applyGrade(
-        srsStateOf(prev),
-        args.grade,
-        now,
-        args.responseMs ?? null,
-        word.cefr,
-      );
-      const correct = args.grade === "again" ? 0 : 1;
-      const values = {
-        wordId: args.wordId,
-        status: srs.status,
-        depth: args.depth ?? prev?.depth ?? defaultDepth(word.valueScore),
-        ease: srs.ease,
-        intervalDays: srs.intervalDays,
-        reps: srs.reps,
-        lapses: srs.lapses,
-        correctCount: (prev?.correctCount ?? 0) + correct,
-        wrongCount: (prev?.wrongCount ?? 0) + (1 - correct),
-        starred: familiarityForGrade(args.grade) === "new" ? 1 : 0,
-        familiarity: familiarityForGrade(args.grade),
-        confidence: srs.confidence,
-        dueAt: srs.dueAt,
-        scheduleVersion: 1,
-        firstLearnedAt: prev?.firstLearnedAt ?? now,
-        lastReviewedAt: now,
-        updatedAt: now,
-      };
-      const [saved] = prev
-        ? await db
-            .update(schema.wordProgress)
-            .set(values)
-            .where(eq(schema.wordProgress.wordId, args.wordId))
-            .returning()
-        : await db.insert(schema.wordProgress).values(values).returning();
-      const [log] = await db
-        .insert(schema.reviewLog)
-        .values({
-          kind: "word",
-          itemId: String(args.wordId),
-          mode: args.mode,
-          grade: args.grade,
-          correct,
-          responseMs: args.responseMs ?? null,
-          prevIntervalDays: prev?.intervalDays ?? 0,
-          intervalDays: srs.intervalDays,
-          prevConfidence: confidenceOf(prev),
-          confidence: srs.confidence,
-          prevStateJson: JSON.stringify(prev ?? null),
-          eventType: gradeEventType(
-            prev,
-            dueBeforeFor(args.localDate, args.tzOffsetMinutes),
-            args.requeue,
-          ),
-          prevDueAt: prev?.dueAt ?? null,
-          localDate: args.localDate,
-        })
-        .returning({ id: schema.reviewLog.id });
-      await saveSentence(ctx, "word", String(args.wordId), args.sentence);
-      ctx.invalidateQueries();
-      return {
-        progress: progressOut(saved) as z.infer<typeof progressShape>,
-        nextLabel: intervalLabel(srs.intervalDays),
-        logId: log?.id ?? 0,
-        gradePreviews: gradePreviews(srsStateOf(saved), word.cefr),
-      };
+      return gradeItemCore(ctx, {
+        kind: "word",
+        id: String(args.wordId),
+        grade: args.grade,
+        mode: args.mode,
+        depth: args.depth,
+        responseMs: args.responseMs,
+        sentence: args.sentence,
+        requeue: args.requeue,
+        localDate: args.localDate,
+        tzOffsetMinutes: args.tzOffsetMinutes,
+      });
     },
   }),
-
   setWordState: defineAction({
     description:
       "统一生熟度标识（详情页底部四格）：unknown 忘了进生词本（低置信，1–3 天后抽查）、unsure 模糊进生词本（中低，3–5 天）、known 记得进熟词本待确认（中高，30 天起）、master 秒懂进熟词本已确认（高，60 天起）、star 旧版生词标记（中低，3 天）、unstar/unmark 移出本子不改变已排抽查日、depth 调深度、reset 重置。流转记日志可撤销。",
@@ -1932,6 +881,167 @@ export const Actions = {
     },
   }),
 
+  getPhonemeExamples: defineAction({
+    description:
+      "音素详情卡举一反三：按 RP 44 音素符号（accent 决定英/美对应检索，如美式 /ɒ/ 查 /ɑː/、/əʊ/ 查 /oʊ/、/ɪə/ 查 /ɪr/ 序列）从拼读数据检索含该音素的词，按词首/词中/词尾分组、价值分排序，每组至多 5 个，带生熟状态；grapheme 可只看某拼写组合的例词。只读不记账。",
+    request: z.object({
+      symbol: z.string().min(1).max(4),
+      accent: z.enum(["en-GB", "en-US"]).default("en-GB"),
+      grapheme: z.string().max(12).optional(),
+    }),
+    response: z.object({
+      symbol: z.string(),
+      total: z.number(),
+      learned: z.number(),
+      groups: z.array(
+        z.object({
+          position: z.enum(["initial", "medial", "final"]),
+          items: z.array(phonemeExampleShape),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      if (!(PHONEME_SYMBOLS as readonly string[]).includes(args.symbol)) {
+        throw new Error("不是 44 音素之一");
+      }
+      const db = ctx.db<typeof schema>();
+      const { words, phonicsByWordId } = await dataset();
+      const wp = await db.select().from(schema.wordProgress);
+      const progress = new Map(wp.map((p) => [p.wordId, p]));
+      const patterns = phonemePatterns(args.symbol, args.accent);
+      const variantSet = new Set(patterns.flat());
+      // 拼写过滤候选：a-e 的字母块是 a（e 静音）、ve 的是 v、kn 的
+      // 可能是 kn 或 n——候选放宽但仍要求该块确实读出目标音素。
+      const g = (args.grapheme ?? "").toLowerCase();
+      const graphemeCandidates = g
+        ? new Set([
+            g,
+            g.replace(/-/g, ""),
+            g.split("-")[0] ?? g,
+            // a-e→a、ve→v、our→ou（美式 r 单独成块）、ear→ea
+            g.length >= 2 ? g.slice(0, -1) : g,
+            g.replace(/[^a-z]/g, "").slice(0, 1),
+          ])
+        : null;
+      interface Hit {
+        word: Word;
+        positions: Set<number>;
+        grapheme: string;
+      }
+      const hits: Hit[] = [];
+      let total = 0;
+      let learned = 0;
+      for (const w of words) {
+        const phonics = phonicsByWordId.get(w.id);
+        const seq = wordPhonemeSeq(phonics, args.accent);
+        if (seq.length === 0) continue;
+        const positions = phonemePositions(seq, patterns);
+        if (positions.size === 0) continue;
+        const p = progress.get(w.id);
+        const isLearned = Boolean(
+          p && (p.reps > 0 || p.familiarity === "known"),
+        );
+        total += 1;
+        if (isLearned) learned += 1;
+        const record =
+          args.accent === "en-GB"
+            ? phonics && phonics.uk.syllables.length > 0
+              ? phonics.uk
+              : phonics?.us
+            : phonics && phonics.us.syllables.length > 0
+              ? phonics.us
+              : phonics?.uk;
+        const units = record?.units ?? [];
+        const hitUnit = units.find(
+          (u) =>
+            u.phonemes.some((ph) => variantSet.has(ph)) &&
+            (!graphemeCandidates ||
+              graphemeCandidates.has(u.grapheme.toLowerCase())),
+        );
+        if (graphemeCandidates && !hitUnit) continue;
+        hits.push({ word: w, positions, grapheme: hitUnit?.grapheme ?? "" });
+      }
+      hits.sort(
+        (a, b) =>
+          b.word.valueScore - a.word.valueScore ||
+          a.word.queueNo - b.word.queueNo,
+      );
+      const used = new Set<number>();
+      const groupOf = (position: number) =>
+        hits
+          .filter((h) => h.positions.has(position) && !used.has(h.word.id))
+          .slice(0, 5)
+          .map((h) => {
+            used.add(h.word.id);
+            const p = progress.get(h.word.id);
+            return {
+              id: h.word.id,
+              word: h.word.word,
+              ipaUk: h.word.ipaUk,
+              ipaUs: h.word.ipaUs,
+              cefr: h.word.cefr,
+              meaningsZh: (h.word.meaningsZh.split("|")[0] ?? "").trim(),
+              grapheme: h.grapheme,
+              familiarity: p?.familiarity ?? null,
+              confidence: confidenceOf(p),
+              learned: Boolean(p && (p.reps > 0 || p.familiarity === "known")),
+            };
+          });
+      return {
+        symbol: args.symbol,
+        total,
+        learned,
+        groups: [
+          { position: "initial" as const, items: groupOf(0) },
+          { position: "medial" as const, items: groupOf(1) },
+          { position: "final" as const, items: groupOf(2) },
+        ],
+      };
+    },
+  }),
+
+  getPhonemeStats: defineAction({
+    description:
+      "互动音标表已学标记：44 音素各自在词库中出现于多少词、其中已学（reps>0 或熟词本，与课程已学同口径）多少词，按 accent 的英/美对应关系统计。只读不打卡。",
+    request: z.object({
+      accent: z.enum(["en-GB", "en-US"]).default("en-GB"),
+    }),
+    response: z.object({
+      stats: z.array(
+        z.object({
+          symbol: z.string(),
+          total: z.number(),
+          learned: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { words, phonicsByWordId } = await dataset();
+      const wp = await db.select().from(schema.wordProgress);
+      const progress = new Map(wp.map((p) => [p.wordId, p]));
+      const seqs = words.map((w) => ({
+        id: w.id,
+        seq: wordPhonemeSeq(phonicsByWordId.get(w.id), args.accent),
+      }));
+      return {
+        stats: PHONEME_SYMBOLS.map((symbol) => {
+          const patterns = phonemePatterns(symbol, args.accent);
+          let total = 0;
+          let learned = 0;
+          for (const { id, seq } of seqs) {
+            if (seq.length === 0) continue;
+            if (phonemePositions(seq, patterns).size === 0) continue;
+            total += 1;
+            const p = progress.get(id);
+            if (p && (p.reps > 0 || p.familiarity === "known")) learned += 1;
+          }
+          return { symbol, total, learned };
+        }),
+      };
+    },
+  }),
+
   browseLibrary: defineAction({
     description:
       "统一词库浏览：单词 11,000 / 词块 1,100 / 句型 400 共用骨架。句型分搭配句型 300（沿用词块分类）与语法句型 100 两组，patternGroup 可只看一组。section 为空返回三库生熟/到期计数（含句型两组拆分）与分组统计（单词按 CEFR 层、词块按六大类别、句型按组别+类别）；section=group 返回某分组内分页条目（词块按核心动词家族聚合）；section=flat 按生熟本、跨库搜索（英文框架/中文/pattern）、CEFR、主题/类别、词块类型、句型组别、状态、深度与排序筛选分页，生词本/熟词本默认按抽查日临近排序、逾期置顶。",
@@ -1942,7 +1052,7 @@ export const Actions = {
       cefr: z.string().max(4).default(""),
       facet: z.string().max(30).default(""),
       status: z
-        .enum(["all", "new", "learning", "review", "unmarked", "due", "pending"])
+        .enum(["all", "new", "learned", "learning", "review", "unmarked", "due", "pending"])
         .default("all"),
       depth: z.enum(["", "D1", "D2", "D3"]).default(""),
       chunkType: z.string().max(10).default(""),
@@ -2037,6 +1147,7 @@ export const Actions = {
         legacySchedule: boolean;
         dueAt: Date | null;
         due: boolean;
+        starred: boolean;
       }
       const entryDue = (p: AnyProgressRow | undefined): boolean =>
         isDue(p, dueBefore);
@@ -2069,6 +1180,7 @@ export const Actions = {
           legacySchedule: isLegacySchedule(p),
           dueAt: p?.dueAt ?? null,
           due: entryDue(p),
+          starred: (p?.starred ?? 0) !== 0,
         };
       });
       const chunkEntries: Entry[] = chunks.map((c) => {
@@ -2102,6 +1214,7 @@ export const Actions = {
           legacySchedule: isLegacySchedule(p),
           dueAt: p?.dueAt ?? null,
           due: entryDue(p),
+          starred: (p?.starred ?? 0) !== 0,
         };
       });
       const patternEntries: Entry[] = patterns.map((pat) => {
@@ -2133,6 +1246,7 @@ export const Actions = {
           legacySchedule: isLegacySchedule(p),
           dueAt: p?.dueAt ?? null,
           due: entryDue(p),
+          starred: (p?.starred ?? 0) !== 0,
         };
       });
       const entriesOf = (kind: "word" | "chunk" | "pattern") =>
@@ -2247,6 +1361,9 @@ export const Actions = {
           return false;
         if (args.status === "new") {
           if (!(e.reps === 0 && e.familiarity !== "known")) return false;
+        } else if (args.status === "learned") {
+          // 已学口径与课程进度/今日数字行一致：评分过或已进熟词本。
+          if (!(e.reps > 0 || e.familiarity === "known")) return false;
         } else if (args.status === "unmarked") {
           if (e.familiarity) return false;
         } else if (args.status === "due") {
@@ -2416,6 +1533,7 @@ export const Actions = {
                   : new Date()),
           ),
           due: e.due,
+          starred: e.starred,
         })),
       };
     },
@@ -2427,6 +1545,8 @@ export const Actions = {
     request: z.object({
       limit: z.number().int().min(1).max(60).optional(),
       extra: z.boolean().optional(),
+      courseId: z.string().max(80).optional(),
+      onlyCourse: z.boolean().optional(),
       localDate,
       tzOffsetMinutes,
     }),
@@ -2462,19 +1582,37 @@ export const Actions = {
             (a.dueAt?.getTime() ?? 0) - (b.dueAt?.getTime() ?? 0),
         );
       const today = await todayCounts(ctx, args.localDate);
+      const course = args.courseId ? await getCourseRow(ctx, args.courseId) : null;
+      const courseRefIds = course
+        ? (await courseRefs(ctx, course)).filter((r) => r.kind === "chunk").map((r) => r.itemId)
+        : null;
+      const scopedDue = courseRefIds && args.onlyCourse
+        ? due.filter((p) => courseRefIds.includes(p.chunkId))
+        : due;
       const allowance = dailyAllowance(
-        settings.chunkDaily,
+        course ? course.dailyAmount : settings.chunkDaily,
         today.chunks,
-        due.length,
+        scopedDue.length,
         args.extra ?? false,
         args.limit,
       );
       const picked: { chunk: Chunk; isNew: boolean }[] = [];
-      for (const p of due.slice(0, allowance.dueCap)) {
+      for (const p of scopedDue.slice(0, allowance.dueCap)) {
         const c = chunkById.get(p.chunkId);
         if (c) picked.push({ chunk: c, isNew: false });
       }
-      if (allowance.freshAllowance > 0) {
+      if (allowance.freshAllowance > 0 && courseRefIds) {
+        const fresh = courseRefIds
+          .map((id) => chunkById.get(id))
+          .filter((c): c is Chunk => Boolean(c))
+          .filter((c) => {
+            const p = byId.get(c.id);
+            return !p || (p.reps === 0 && p.familiarity !== "known");
+          });
+        for (const c of fresh.slice(0, allowance.freshAllowance)) {
+          picked.push({ chunk: c, isNew: (byId.get(c.id)?.reps ?? 0) === 0 });
+        }
+      } else if (allowance.freshAllowance > 0) {
         const startIdx = cefrIndex(settings.startCefr);
         const fresh = chunks
           .filter((c) => {
@@ -2496,7 +1634,7 @@ export const Actions = {
       }
       const sentences = await sentenceMap(ctx, "chunk");
       return {
-        dailySetting: settings.chunkDaily,
+        dailySetting: course ? course.dailyAmount : settings.chunkDaily,
         todayDone: today.chunks,
         dailyRemaining: allowance.dailyRemaining,
         extra: args.extra ?? false,
@@ -2511,7 +1649,7 @@ export const Actions = {
             };
           }),
         ),
-        dueTotal: due.length,
+        dueTotal: scopedDue.length,
       };
     },
   }),
@@ -2534,83 +1672,19 @@ export const Actions = {
       gradePreviews: gradePreviewShape,
     }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const { chunkById } = await dataset();
-      const chunk = chunkById.get(args.chunkId);
-      if (!chunk) throw new Error("词块库中没有这一条");
-      const existing = await db
-        .select()
-        .from(schema.chunkProgress)
-        .where(eq(schema.chunkProgress.chunkId, args.chunkId));
-      const prev = existing[0];
-      const now = new Date();
-      const srs = applyGrade(
-        srsStateOf(prev),
-        args.grade,
-        now,
-        args.responseMs ?? null,
-        chunk.cefr,
-      );
-      const correct = args.grade === "again" ? 0 : 1;
-      const values = {
-        chunkId: args.chunkId,
-        status: srs.status,
-        ease: srs.ease,
-        intervalDays: srs.intervalDays,
-        reps: srs.reps,
-        lapses: srs.lapses,
-        correctCount: (prev?.correctCount ?? 0) + correct,
-        wrongCount: (prev?.wrongCount ?? 0) + (1 - correct),
-        starred: familiarityForGrade(args.grade) === "new" ? 1 : 0,
-        familiarity: familiarityForGrade(args.grade),
-        confidence: srs.confidence,
-        dueAt: srs.dueAt,
-        scheduleVersion: 1,
-        firstLearnedAt: prev?.firstLearnedAt ?? now,
-        lastReviewedAt: now,
-        updatedAt: now,
-      };
-      const [saved] = prev
-        ? await db
-            .update(schema.chunkProgress)
-            .set(values)
-            .where(eq(schema.chunkProgress.chunkId, args.chunkId))
-            .returning()
-        : await db.insert(schema.chunkProgress).values(values).returning();
-      const [log] = await db
-        .insert(schema.reviewLog)
-        .values({
-          kind: "chunk",
-          itemId: args.chunkId,
-          mode: "chunk",
-          grade: args.grade,
-          correct,
-          responseMs: args.responseMs ?? null,
-          prevIntervalDays: prev?.intervalDays ?? 0,
-          intervalDays: srs.intervalDays,
-          prevConfidence: confidenceOf(prev),
-          confidence: srs.confidence,
-          prevStateJson: JSON.stringify(prev ?? null),
-          eventType: gradeEventType(
-            prev,
-            dueBeforeFor(args.localDate, args.tzOffsetMinutes),
-            args.requeue,
-          ),
-          prevDueAt: prev?.dueAt ?? null,
-          localDate: args.localDate,
-        })
-        .returning({ id: schema.reviewLog.id });
-      await saveSentence(ctx, "chunk", args.chunkId, args.sentence);
-      ctx.invalidateQueries();
-      return {
-        progress: progressOut(saved) as z.infer<typeof progressShape>,
-        nextLabel: intervalLabel(srs.intervalDays),
-        logId: log?.id ?? 0,
-        gradePreviews: gradePreviews(srsStateOf(saved), chunk.cefr),
-      };
+      return gradeItemCore(ctx, {
+        kind: "chunk",
+        id: args.chunkId,
+        grade: args.grade,
+        mode: "chunk",
+        responseMs: args.responseMs,
+        sentence: args.sentence,
+        requeue: args.requeue,
+        localDate: args.localDate,
+        tzOffsetMinutes: args.tzOffsetMinutes,
+      });
     },
   }),
-
   setChunkState: defineAction({
     description:
       "统一词块生熟度标识（详情页底部四格，与单词同一套置信度规则）：unknown 忘了进生词本（低，1–3 天）、unsure 模糊进生词本（中低，3–5 天）、known 记得进熟词本待确认（中高，30 天起）、master 秒懂已确认（高，60 天起）、star 旧版生词标记（中低，3 天）、unstar/unmark 移出不改变已排抽查日、reset 重置。流转记日志可撤销。",
@@ -2752,6 +1826,8 @@ export const Actions = {
     request: z.object({
       limit: z.number().int().min(1).max(60).optional(),
       extra: z.boolean().optional(),
+      courseId: z.string().max(80).optional(),
+      onlyCourse: z.boolean().optional(),
       localDate,
       tzOffsetMinutes,
     }),
@@ -2787,19 +1863,37 @@ export const Actions = {
             (a.dueAt?.getTime() ?? 0) - (b.dueAt?.getTime() ?? 0),
         );
       const today = await todayCounts(ctx, args.localDate);
+      const course = args.courseId ? await getCourseRow(ctx, args.courseId) : null;
+      const courseRefIds = course
+        ? (await courseRefs(ctx, course)).filter((r) => r.kind === "pattern").map((r) => r.itemId)
+        : null;
+      const scopedDue = courseRefIds && args.onlyCourse
+        ? due.filter((p) => courseRefIds.includes(p.patternId))
+        : due;
       const allowance = dailyAllowance(
-        settings.patternDaily,
+        course ? course.dailyAmount : settings.patternDaily,
         today.patterns,
-        due.length,
+        scopedDue.length,
         args.extra ?? false,
         args.limit,
       );
       const picked: { pattern: SentencePattern; isNew: boolean }[] = [];
-      for (const p of due.slice(0, allowance.dueCap)) {
+      for (const p of scopedDue.slice(0, allowance.dueCap)) {
         const pat = patternById.get(p.patternId);
         if (pat) picked.push({ pattern: pat, isNew: false });
       }
-      if (allowance.freshAllowance > 0) {
+      if (allowance.freshAllowance > 0 && courseRefIds) {
+        const fresh = courseRefIds
+          .map((id) => patternById.get(id))
+          .filter((pat): pat is SentencePattern => Boolean(pat))
+          .filter((pat) => {
+            const p = byId.get(pat.id);
+            return !p || (p.reps === 0 && p.familiarity !== "known");
+          });
+        for (const pat of fresh.slice(0, allowance.freshAllowance)) {
+          picked.push({ pattern: pat, isNew: (byId.get(pat.id)?.reps ?? 0) === 0 });
+        }
+      } else if (allowance.freshAllowance > 0) {
         const startIdx = cefrIndex(settings.startCefr);
         const categoryRank = (pat: SentencePattern) => {
           const order =
@@ -2848,7 +1942,7 @@ export const Actions = {
       }
       const sentences = await sentenceMap(ctx, "pattern");
       return {
-        dailySetting: settings.patternDaily,
+        dailySetting: course ? course.dailyAmount : settings.patternDaily,
         todayDone: today.patterns,
         dailyRemaining: allowance.dailyRemaining,
         extra: args.extra ?? false,
@@ -2863,13 +1957,13 @@ export const Actions = {
             };
           }),
         ),
-        dueTotal: due.length,
+        dueTotal: scopedDue.length,
       };
     },
   }),
 
   gradePattern: defineAction({
-    description: "给一个句型评分，与单词/词块同一套置信度规则：忘了 1–3 天/模糊 3–5 天进生词本，记得 30 天起进熟词本待确认，秒懂 60 天起已确认。responseMs 只计展开例句前的时间。",
+    description: "给一个句型评分，与单词同一套置信度规则：忘了 1–3 天/模糊 3–5 天进生词本，记得 30 天起进熟词本待确认，秒懂 60 天起已确认。responseMs 只计展开释义前的时间。",
     request: z.object({
       patternId: z.string().min(1).max(80),
       grade: gradeEnum,
@@ -2886,83 +1980,19 @@ export const Actions = {
       gradePreviews: gradePreviewShape,
     }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const { patternById } = await dataset();
-      const pattern = patternById.get(args.patternId);
-      if (!pattern) throw new Error("句型库中没有这一条");
-      const existing = await db
-        .select()
-        .from(schema.patternProgress)
-        .where(eq(schema.patternProgress.patternId, args.patternId));
-      const prev = existing[0];
-      const now = new Date();
-      const srs = applyGrade(
-        srsStateOf(prev),
-        args.grade,
-        now,
-        args.responseMs ?? null,
-        pattern.cefr,
-      );
-      const correct = args.grade === "again" ? 0 : 1;
-      const values = {
-        patternId: args.patternId,
-        status: srs.status,
-        ease: srs.ease,
-        intervalDays: srs.intervalDays,
-        reps: srs.reps,
-        lapses: srs.lapses,
-        correctCount: (prev?.correctCount ?? 0) + correct,
-        wrongCount: (prev?.wrongCount ?? 0) + (1 - correct),
-        starred: familiarityForGrade(args.grade) === "new" ? 1 : 0,
-        familiarity: familiarityForGrade(args.grade),
-        confidence: srs.confidence,
-        dueAt: srs.dueAt,
-        scheduleVersion: 1,
-        firstLearnedAt: prev?.firstLearnedAt ?? now,
-        lastReviewedAt: now,
-        updatedAt: now,
-      };
-      const [saved] = prev
-        ? await db
-            .update(schema.patternProgress)
-            .set(values)
-            .where(eq(schema.patternProgress.patternId, args.patternId))
-            .returning()
-        : await db.insert(schema.patternProgress).values(values).returning();
-      const [log] = await db
-        .insert(schema.reviewLog)
-        .values({
-          kind: "pattern",
-          itemId: args.patternId,
-          mode: "pattern",
-          grade: args.grade,
-          correct,
-          responseMs: args.responseMs ?? null,
-          prevIntervalDays: prev?.intervalDays ?? 0,
-          intervalDays: srs.intervalDays,
-          prevConfidence: confidenceOf(prev),
-          confidence: srs.confidence,
-          prevStateJson: JSON.stringify(prev ?? null),
-          eventType: gradeEventType(
-            prev,
-            dueBeforeFor(args.localDate, args.tzOffsetMinutes),
-            args.requeue,
-          ),
-          prevDueAt: prev?.dueAt ?? null,
-          localDate: args.localDate,
-        })
-        .returning({ id: schema.reviewLog.id });
-      await saveSentence(ctx, "pattern", args.patternId, args.sentence);
-      ctx.invalidateQueries();
-      return {
-        progress: progressOut(saved) as z.infer<typeof progressShape>,
-        nextLabel: intervalLabel(srs.intervalDays),
-        logId: log?.id ?? 0,
-        gradePreviews: gradePreviews(srsStateOf(saved), pattern.cefr),
-      };
+      return gradeItemCore(ctx, {
+        kind: "pattern",
+        id: args.patternId,
+        grade: args.grade,
+        mode: "pattern",
+        responseMs: args.responseMs,
+        sentence: args.sentence,
+        requeue: args.requeue,
+        localDate: args.localDate,
+        tzOffsetMinutes: args.tzOffsetMinutes,
+      });
     },
   }),
-
   setPatternState: defineAction({
     description:
       "统一句型生熟度标识（详情页底部四格，与单词/词块同一套置信度规则）：unknown 忘了进生词本（低，1–3 天）、unsure 模糊进生词本（中低，3–5 天）、known 记得进熟词本待确认（中高，30 天起）、master 秒懂已确认（高，60 天起）、star 旧版生词标记（中低，3 天）、unstar/unmark 移出不改变已排抽查日、reset 重置。流转记日志可撤销。",
@@ -3359,7 +2389,7 @@ export const Actions = {
             lapses: prev?.lapses ?? 0,
             correctCount: prev?.correctCount ?? 0,
             wrongCount: prev?.wrongCount ?? 0,
-            starred: familiarityForGrade(grade) === "new" ? 1 : 0,
+            starred: prev?.starred ?? 0,
             familiarity: familiarityForGrade(grade),
             confidence: srs.confidence,
             dueAt: srs.dueAt,
@@ -3468,7 +2498,7 @@ export const Actions = {
           lapses: prev?.lapses ?? 0,
           correctCount: prev?.correctCount ?? 0,
           wrongCount: prev?.wrongCount ?? 0,
-          starred: 1,
+          starred: prev?.starred ?? 0,
           familiarity: "new" as const,
           confidence: srs.confidence,
           dueAt: srs.dueAt,
@@ -3515,10 +2545,12 @@ export const Actions = {
 
   getQuiz: defineAction({
     description:
-      "生成一组测验题：释义选择、拼写、例句填空、词块句型（词块 1,100 与句型 400 混排），或输入输出组——听力跟读（TTS 读例句选中文）、阅读理解（例句选中文理解）、口语复述与写作造句（中文提示+框架，参考句展开后自评、造句保存）；已学池含评分过的与诊断/手动进熟词本的，不足时用起始层队列热身；题面音标随主攻口音。冲刺总测由客户端混排本动作多组题与知识题。",
+      "生成一组测验题：释义选择、中文选词（看中文选英文，干扰项同层同主题并排除同义/近形）、读词填空（中文释义+发音，键盘补全单词）、拼写、例句填空、词块句型（词块 1,100 与句型 400 混排），或输入输出组——听力跟读、阅读理解、口语复述与写作造句。scope 可限定范围（全部词库/生词本/熟词本/某课程/某课程某单元）：题目只从范围内抽（含课程里的自定义词条），范围太小时干扰项从全库放宽但题目不越界并在 scopeNote 明示；全部词库时已学池不足用起始层队列热身。冲刺总测由客户端混排本动作多组题与知识题。",
     request: z.object({
       type: z.enum([
         "meaning",
+        "zh2en",
+        "readfill",
         "spelling",
         "cloze",
         "chunk",
@@ -3528,6 +2560,13 @@ export const Actions = {
         "writing",
       ]),
       count: z.number().int().min(3).max(30).default(10),
+      scope: z
+        .object({
+          kind: z.enum(["all", "newbook", "knownbook", "course"]),
+          courseId: z.string().max(80).optional(),
+          unitId: z.string().max(120).optional(),
+        })
+        .optional(),
     }),
     response: z.object({
       scopeNote: z.string(),
@@ -3551,8 +2590,6 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const settings = await loadSettings(ctx);
       const { words, wordById, chunks, chunkById, patterns, patternById } = await dataset();
-      const primaryIpa = (w: Word) =>
-        settings.accent === "en-US" ? w.ipaUs || w.ipaUk : w.ipaUk || w.ipaUs;
       const firstSense = (m: string) => (m.split("|")[0] ?? m).trim();
       // Option texts are deduplicated after normalization: two identical
       // options with only one marked correct must never appear.
@@ -3592,10 +2629,44 @@ export const Actions = {
               ? "口语"
               : args.type === "writing"
                 ? "写作"
-                : kind === "word"
+                : kind === "word" || kind === "custom"
                   ? "词汇"
                   : "词块句型";
       let scopeNote = "";
+
+      // 范围选择：题目只从范围内抽。课程范围含自定义词条；
+      // 生/熟词本按 familiarity 过滤；干扰项可放宽到全库（见各题型）。
+      const scope = args.scope;
+      const scoped = Boolean(scope && scope.kind !== "all");
+      let scopeLabel = "全部词库";
+      let scopedKeys: Set<string> | null = null;
+      if (scope?.kind === "course" && scope.courseId) {
+        const course = await getCourseRow(ctx, scope.courseId);
+        const refs = await courseRefs(ctx, course);
+        const inUnit = scope.unitId
+          ? refs.filter((r) => r.unitId === scope.unitId)
+          : refs;
+        scopedKeys = new Set(inUnit.map((r) => `${r.kind}:${r.itemId}`));
+        const unitTitle = inUnit[0]?.unitTitle;
+        scopeLabel =
+          scope.unitId && unitTitle
+            ? `课程「${course.name}」${unitTitle}`
+            : `课程「${course.name}」`;
+      } else if (scope?.kind === "newbook") {
+        scopeLabel = "生词本";
+      } else if (scope?.kind === "knownbook") {
+        scopeLabel = "熟词本";
+      }
+      const inScope = (
+        kind: string,
+        id: string,
+        familiarity?: string | null,
+      ): boolean => {
+        if (!scoped || !scope) return true;
+        if (scope.kind === "newbook") return familiarity === "new";
+        if (scope.kind === "knownbook") return familiarity === "known";
+        return scopedKeys?.has(`${kind}:${id}`) ?? false;
+      };
 
       if (args.type === "chunk") {
         const cp = await db.select().from(schema.chunkProgress);
@@ -3612,11 +2683,31 @@ export const Actions = {
           .filter((pat): pat is SentencePattern => Boolean(pat));
         const learnedTotal = learnedChunks.length + learnedPatterns.length;
         const useLearned = learnedTotal >= 8;
-        const chunkPool = useLearned ? learnedChunks : chunks;
-        const patternPool = useLearned ? learnedPatterns : patterns;
-        scopeNote = useLearned
-          ? `从你已学的 ${learnedChunks.length} 个词块与 ${learnedPatterns.length} 个句型中出题（已学含诊断/手动进熟词本），答错自动进生词本提前抽查`
-          : "已学词块/句型还少，先从词块库与句型库（搭配 300 + 语法 100）混排热身，答错自动进生词本";
+        const chunkFam = new Map(cp.map((p) => [p.chunkId, p.familiarity]));
+        const patternFam = new Map(pp.map((p) => [p.patternId, p.familiarity]));
+        const chunkPool = scoped
+          ? chunks.filter((c) => inScope("chunk", c.id, chunkFam.get(c.id)))
+          : useLearned
+            ? learnedChunks
+            : chunks;
+        const patternPool = scoped
+          ? patterns.filter((pat) =>
+              inScope("pattern", pat.id, patternFam.get(pat.id)),
+            )
+          : useLearned
+            ? learnedPatterns
+            : patterns;
+        if (scoped && chunkPool.length + patternPool.length === 0) {
+          return {
+            scopeNote: `${scopeLabel} 里没有词块/句型，换个范围`,
+            questions: [],
+          };
+        }
+        scopeNote = scoped
+          ? `${scopeLabel} · 词块 ${chunkPool.length} · 句型 ${patternPool.length}`
+          : useLearned
+            ? `已学词块 ${learnedChunks.length} · 句型 ${learnedPatterns.length}`
+            : "词块库 + 句型库";
         // Guarantee both kinds appear when both pools are available, so
         // 「词块句型」 never degenerates into chunk-only questions.
         let patternCount = Math.round(
@@ -3671,7 +2762,7 @@ export const Actions = {
               kind: "pattern",
               itemId: pat.id,
               prompt: firstSense(displayChunkMeanings(pat.meaningsZh)),
-              promptSub: `${pat.group} · ${pat.category} · 例：${pat.example1Zh}`,
+              promptSub: pat.example1Zh ? `例：${pat.example1Zh}` : pat.category,
               options,
               answerIndex: options.indexOf(pat.pattern),
               answerText: pat.pattern,
@@ -3708,12 +2799,18 @@ export const Actions = {
           // Question form follows the chunk type: frames are completed,
           // social formulas are chosen for a situation, the rest are
           // meaning -> chunk with the pattern as the production cue.
+          // 句型提示里若含词块本身必须遮掉，否则选项里直接露答案。
+          const blankedPattern = c.pattern
+            .split(c.chunk)
+            .join("＿＿＿＿");
           const promptSub =
-            c.chunkType === "句型框"
-              ? `补全句型：${c.pattern}`
-              : c.chunkType === "社交套话"
-                  ? `情景回应 · 例：${c.example1Zh}`
-                  : `句型：${c.pattern}`;
+            c.chunkType === "社交套话"
+              ? c.example1Zh
+                ? `例：${c.example1Zh}`
+                : ""
+              : blankedPattern !== c.chunk
+                ? blankedPattern
+                : "";
           questions.push({
             kind: "chunk",
             itemId: c.id,
@@ -3748,11 +2845,31 @@ export const Actions = {
           .map((row) => patternById.get(row.patternId))
           .filter((pat): pat is SentencePattern => Boolean(pat));
         const useLearned = learnedChunks.length + learnedPatterns.length >= 6;
-        const chunkPool = useLearned ? learnedChunks : chunks;
-        const patternPool = useLearned ? learnedPatterns : patterns;
-        scopeNote = useLearned
-          ? `从你已学的词块与句型中出题：${args.type === "speaking" ? "看中文提示，先开口说，再展开参考句自评" : "看中文提示与框架，写一句自己的句子，再展开参考句自评"}。只保存造句与自评，不自动批改；自评「还不能」会进生词本提前抽查`
-          : `已学词块/句型还少，先从词块库与句型库热身：${args.type === "speaking" ? "看中文提示，先开口说，再展开参考句自评" : "看中文提示与框架，写一句自己的句子，再展开参考句自评"}。只保存造句与自评，不自动批改`;
+        const chunkFam = new Map(cp.map((p) => [p.chunkId, p.familiarity]));
+        const patternFam = new Map(pp.map((p) => [p.patternId, p.familiarity]));
+        const chunkPool = scoped
+          ? chunks.filter((c) => inScope("chunk", c.id, chunkFam.get(c.id)))
+          : useLearned
+            ? learnedChunks
+            : chunks;
+        const patternPool = scoped
+          ? patterns.filter((pat) =>
+              inScope("pattern", pat.id, patternFam.get(pat.id)),
+            )
+          : useLearned
+            ? learnedPatterns
+            : patterns;
+        if (scoped && chunkPool.length + patternPool.length === 0) {
+          return {
+            scopeNote: `${scopeLabel} 里没有词块/句型，换个范围`,
+            questions: [],
+          };
+        }
+        scopeNote = scoped
+          ? `${scopeLabel} · 词块 ${chunkPool.length} · 句型 ${patternPool.length}`
+          : useLearned
+            ? "已学词块与句型"
+            : "词块库 + 句型库";
         type Picked =
           | { kind: "chunk"; chunk: Chunk }
           | { kind: "pattern"; pattern: SentencePattern };
@@ -3782,7 +2899,7 @@ export const Actions = {
             kind: item.kind,
             itemId: isPattern ? item.pattern.id : item.chunk.id,
             prompt: exampleZh,
-            promptSub: `${args.type === "speaking" ? "用这个框架开口说" : "用这个框架写一句"}：${patternText}（${firstSense(meaning)}）`,
+            promptSub: `${patternText}（${firstSense(meaning)}）`,
             options: [],
             answerIndex: -1,
             answerText: exampleEn,
@@ -3795,25 +2912,176 @@ export const Actions = {
         return { scopeNote, questions };
       }
 
-      const wp = await db.select().from(schema.wordProgress);
-      const learnedWords = wp
-        .filter((p) => p.reps > 0 || p.familiarity === "known")
-        .sort((a, b) => b.wrongCount - a.wrongCount)
-        .map((p) => wordById.get(p.wordId))
-        .filter((w): w is Word => Boolean(w));
-      let pool: Word[];
-      if (learnedWords.length >= 12) {
-        pool = learnedWords;
-        scopeNote = `从你已学的 ${learnedWords.length} 个词中出题（含诊断/手动进熟词本），错得多的优先；答错自动进生词本提前抽查，音标为${settings.accent === "en-US" ? "美音" : "英音"}（主攻口音）`;
-      } else {
-        pool = newWordCandidates(
-          words,
-          new Map(wp.map((p) => [p.wordId, p])),
-          settings.startCefr,
-          settings.goalProfile,
-        ).slice(0, 300);
-        scopeNote = `已学词还少，先从 ${settings.startCefr} 层队列前段出题热身；答错自动进生词本，音标为${settings.accent === "en-US" ? "美音" : "英音"}（主攻口音）`;
+      // 单词类题型统一池：基座词 + 自定义词条（课程范围时自定义词
+      // 也能出题，记账走 custom 进度表，与全局一份进度）。
+      interface QuizWord {
+        kind: "word" | "custom";
+        itemId: string;
+        word: string;
+        ipaUk: string;
+        ipaUs: string;
+        cefr: string;
+        topic: string;
+        wordType: string;
+        meaningsZh: string;
+        example1En: string;
+        example1Zh: string;
+        example2En: string;
+        example2Zh: string;
+        tipZh: string;
       }
+      const wp = await db.select().from(schema.wordProgress);
+      const xp = await db.select().from(schema.customProgress);
+      const xi = await db.select().from(schema.customItems);
+      const wordProg = new Map(wp.map((row) => [row.wordId, row]));
+      const customProg = new Map(xp.map((row) => [row.customId, row]));
+      const toQuizWord = (w: Word): QuizWord => ({
+        kind: "word",
+        itemId: String(w.id),
+        word: w.word,
+        ipaUk: w.ipaUk,
+        ipaUs: w.ipaUs,
+        cefr: w.cefr,
+        topic: w.topic,
+        wordType: w.wordType,
+        meaningsZh: w.meaningsZh,
+        example1En: w.example1En,
+        example1Zh: w.example1Zh,
+        example2En: w.example2En,
+        example2Zh: w.example2Zh,
+        tipZh: w.tipZh,
+      });
+      const customWords: QuizWord[] = xi
+        .filter((x) => firstSense(x.meaningsZh))
+        .map((x) => ({
+          kind: "custom",
+          itemId: x.id,
+          word: x.word,
+          ipaUk: x.ipaUk,
+          ipaUs: x.ipaUs,
+          cefr: "自定义",
+          topic: "自定义",
+          wordType: "",
+          meaningsZh: x.meaningsZh,
+          example1En: x.exampleEn,
+          example1Zh: x.exampleZh,
+          example2En: "",
+          example2Zh: "",
+          tipZh: "",
+        }));
+      const progOf = (w: QuizWord) =>
+        w.kind === "word"
+          ? wordProg.get(Number(w.itemId))
+          : customProg.get(w.itemId);
+      const isLearnedQW = (w: QuizWord) => {
+        const row = progOf(w);
+        return Boolean(row && (row.reps > 0 || row.familiarity === "known"));
+      };
+
+      let pool: QuizWord[];
+      if (scoped) {
+        const scopedPool = [...words.map(toQuizWord), ...customWords].filter(
+          (w) => inScope(w.kind, w.itemId, progOf(w)?.familiarity),
+        );
+        if (scopedPool.length === 0) {
+          return {
+            scopeNote: `${scopeLabel} 里没有可出题的单词，换个范围`,
+            questions: [],
+          };
+        }
+        // 课程范围已学够多时优先测已学（复习向），否则整课/整单元测
+        // （预习向）；生/熟词本本身就是标记池，整池出题。
+        const learnedScoped = scopedPool.filter(isLearnedQW);
+        const preferLearned =
+          scope?.kind === "course" && learnedScoped.length >= 12;
+        pool = preferLearned ? learnedScoped : scopedPool;
+        const noDistractors =
+          args.type === "readfill" || args.type === "spelling";
+        scopeNote = `${scopeLabel} · ${scopedPool.length} 词${preferLearned ? ` · 已学 ${learnedScoped.length}` : ""}${scopedPool.length < 4 && !noDistractors ? " · 干扰项放宽" : ""}`;
+      } else {
+        const learnedWords = wp
+          .filter((row) => row.reps > 0 || row.familiarity === "known")
+          .sort((a, b) => b.wrongCount - a.wrongCount)
+          .map((row) => wordById.get(row.wordId))
+          .filter((w): w is Word => Boolean(w));
+        if (learnedWords.length >= 12) {
+          pool = learnedWords.map(toQuizWord);
+          scopeNote = `已学 ${learnedWords.length} 词`;
+        } else {
+          pool = newWordCandidates(
+            words,
+            new Map(wp.map((row) => [row.wordId, row])),
+            settings.startCefr,
+            settings.goalProfile,
+          )
+            .slice(0, 300)
+            .map(toQuizWord);
+          scopeNote = `${settings.startCefr} 层队列`;
+        }
+      }
+      const ipaOf = (w: QuizWord) =>
+        settings.accent === "en-US" ? w.ipaUs || w.ipaUk : w.ipaUk || w.ipaUs;
+
+      // 干扰项：同层同主题优先、范围内优先；排除同义（任一义项重合）
+      // 与近形（编辑距离 ≤1，如 affect/effect 不互为干扰，避免双解）。
+      const senseSet = (m: string) =>
+        new Set(m.split("|").map((x) => normalizeOption(x)).filter(Boolean));
+      const nearForm = (a: string, b: string): boolean => {
+        const x = a.toLowerCase();
+        const y = b.toLowerCase();
+        if (x === y) return true;
+        if (Math.abs(x.length - y.length) > 1) return false;
+        let i = 0;
+        let j = 0;
+        let diff = 0;
+        while (i < x.length && j < y.length) {
+          if (x[i] === y[j]) {
+            i += 1;
+            j += 1;
+          } else {
+            diff += 1;
+            if (diff > 1) return false;
+            if (x.length > y.length) i += 1;
+            else if (y.length > x.length) j += 1;
+            else {
+              i += 1;
+              j += 1;
+            }
+          }
+        }
+        return diff + (x.length - i) + (y.length - j) <= 1;
+      };
+      const globalWords = words.map(toQuizWord);
+      const wordDistractors = (w: QuizWord): string[] => {
+        const senses = senseSet(w.meaningsZh);
+        const usable = (x: QuizWord) =>
+          !(x.kind === w.kind && x.itemId === w.itemId) &&
+          x.word.toLowerCase() !== w.word.toLowerCase() &&
+          !nearForm(x.word, w.word) &&
+          ![...senseSet(x.meaningsZh)].some((sense) => senses.has(sense));
+        return uniqueDistractors(w.word, [
+          ...shuffle(pool.filter((x) => usable(x) && x.cefr === w.cefr && x.topic === w.topic)),
+          ...shuffle(pool.filter((x) => usable(x))),
+          ...shuffle(globalWords.filter((x) => usable(x) && x.cefr === w.cefr && x.topic === w.topic)),
+          ...shuffle(globalWords.filter((x) => usable(x) && x.cefr === w.cefr && x.wordType === w.wordType && w.wordType !== "")),
+          ...shuffle(globalWords.filter((x) => usable(x) && x.cefr === w.cefr)),
+          ...shuffle(globalWords.filter(usable)),
+        ].map((x) => x.word));
+      };
+      const meaningDistractors = (w: QuizWord): string[] => {
+        const senses = senseSet(w.meaningsZh);
+        const usable = (x: QuizWord) =>
+          !(x.kind === w.kind && x.itemId === w.itemId) &&
+          firstSense(x.meaningsZh) !== firstSense(w.meaningsZh) &&
+          !senses.has(normalizeOption(firstSense(x.meaningsZh)));
+        return uniqueDistractors(firstSense(w.meaningsZh), [
+          ...shuffle(pool.filter((x) => usable(x) && x.cefr === w.cefr && x.topic === w.topic)),
+          ...shuffle(pool.filter((x) => usable(x))),
+          ...shuffle(globalWords.filter((x) => usable(x) && x.cefr === w.cefr && x.topic === w.topic)),
+          ...shuffle(globalWords.filter((x) => usable(x) && x.cefr === w.cefr)),
+          ...shuffle(globalWords.filter(usable)),
+        ].map((x) => firstSense(x.meaningsZh)));
+      };
 
       const blankOut = (sentence: string, word: string): string | null => {
         const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -3826,43 +3094,72 @@ export const Actions = {
 
       for (const w of shuffle(pool)) {
         if (questions.length >= args.count) break;
+        if (!firstSense(w.meaningsZh)) continue;
         if (args.type === "meaning") {
-          const distractors = uniqueDistractors(
-            firstSense(w.meaningsZh),
-            shuffle(
-              words.filter(
-                (x) => x.cefr === w.cefr && x.id !== w.id && firstSense(x.meaningsZh) !== firstSense(w.meaningsZh),
-              ),
-            ).map((x) => firstSense(x.meaningsZh)),
-          );
+          const distractors = meaningDistractors(w);
           if (distractors.length < 3) continue;
           const options = shuffle([firstSense(w.meaningsZh), ...distractors]);
           questions.push({
-            kind: "word",
-            itemId: String(w.id),
+            kind: w.kind,
+            itemId: w.itemId,
             prompt: w.word,
-            promptSub: `${primaryIpa(w)} · ${w.cefr}`,
+            promptSub: [ipaOf(w), w.cefr].filter(Boolean).join(" · "),
             options,
             answerIndex: options.indexOf(firstSense(w.meaningsZh)),
             answerText: firstSense(w.meaningsZh),
             explanation: `${w.word} ${w.meaningsZh}。${w.example1En}（${w.example1Zh}）`,
-            section: sectionOf("word"),
+            section: sectionOf(w.kind),
             speakText: "",
+            referenceText: w.example1En,
+          });
+        } else if (args.type === "zh2en") {
+          // 中文选词：看中文释义选英文单词。
+          const distractors = wordDistractors(w);
+          if (distractors.length < 3) continue;
+          const options = shuffle([w.word, ...distractors]);
+          questions.push({
+            kind: w.kind,
+            itemId: w.itemId,
+            prompt: firstSense(w.meaningsZh),
+            promptSub: w.cefr,
+            options,
+            answerIndex: options.indexOf(w.word),
+            answerText: w.word,
+            explanation: `${w.word} ${ipaOf(w)}：${w.meaningsZh}。${w.example1En}（${w.example1Zh}）`,
+            section: sectionOf(w.kind),
+            speakText: w.word,
+            referenceText: w.example1En,
+          });
+        } else if (args.type === "readfill") {
+          // 读词填空：中文释义 + 发音键，键盘补全单词（首字母提示
+          // 由客户端按难度开关渲染，答案不进题面文本）。
+          if (!/^[a-zA-Z][a-zA-Z'-]*$/.test(w.word)) continue;
+          questions.push({
+            kind: w.kind,
+            itemId: w.itemId,
+            prompt: firstSense(w.meaningsZh),
+            promptSub: `${w.cefr} · ${w.word.replace(/[^a-zA-Z]/g, "").length} 个字母`,
+            options: [],
+            answerIndex: -1,
+            answerText: w.word,
+            explanation: `${w.word} ${ipaOf(w)}：${w.meaningsZh}。${w.example1En}（${w.example1Zh}）`,
+            section: sectionOf(w.kind),
+            speakText: w.word,
             referenceText: w.example1En,
           });
         } else if (args.type === "spelling") {
           if (!/^[a-zA-Z][a-zA-Z'-]*$/.test(w.word)) continue;
-          const blanked = blankOut(w.example1En, w.word);
+          const blanked = w.example1En ? blankOut(w.example1En, w.word) : null;
           questions.push({
-            kind: "word",
-            itemId: String(w.id),
+            kind: w.kind,
+            itemId: w.itemId,
             prompt: firstSense(w.meaningsZh),
-            promptSub: `${primaryIpa(w)} · ${w.cefr}${blanked ? `\n${blanked}` : ""}`,
+            promptSub: `${[ipaOf(w), w.cefr].filter(Boolean).join(" · ")}${blanked ? `\n${blanked}` : ""}`,
             options: [],
             answerIndex: -1,
             answerText: w.word,
-            explanation: `${w.word} ${primaryIpa(w)}：${w.meaningsZh}`,
-            section: sectionOf("word"),
+            explanation: `${w.word} ${ipaOf(w)}：${w.meaningsZh}`,
+            section: sectionOf(w.kind),
             speakText: "",
             referenceText: w.example1En,
           });
@@ -3875,7 +3172,7 @@ export const Actions = {
             shuffle(
               words.filter(
                 (x) =>
-                  x.id !== w.id &&
+                  String(x.id) !== w.itemId &&
                   x.example1Zh &&
                   x.example1Zh !== w.example1Zh &&
                   Math.abs(x.example1Zh.length - w.example1Zh.length) <= 12,
@@ -3885,50 +3182,40 @@ export const Actions = {
           if (distractors.length < 3) continue;
           const options = shuffle([w.example1Zh, ...distractors]);
           questions.push({
-            kind: "word",
-            itemId: String(w.id),
+            kind: w.kind,
+            itemId: w.itemId,
             prompt:
-              args.type === "listening"
-                ? "听例句，选最贴切的中文意思"
-                : w.example1En,
-            promptSub:
-              args.type === "listening"
-                ? `${w.cefr} · 先听整句抓主干，可重播；跟读一遍再选`
-                : `${w.cefr} · 先抓主干（谁做什么），再看细节；生词 ${w.word} ${primaryIpa(w)}`,
+              args.type === "listening" ? "听例句选意思" : w.example1En,
+            promptSub: w.cefr,
             options,
             answerIndex: options.indexOf(w.example1Zh),
             answerText: w.example1Zh,
             explanation: `${w.example1En}（${w.example1Zh}）${w.word}：${w.meaningsZh}`,
-            section: sectionOf("word"),
+            section: sectionOf(w.kind),
             speakText: w.example1En,
             referenceText: w.example1En,
           });
         } else {
-          const blanked1 = blankOut(w.example1En, w.word);
-          const blanked2 = blanked1 ? null : blankOut(w.example2En, w.word);
+          const blanked1 = w.example1En ? blankOut(w.example1En, w.word) : null;
+          const blanked2 = blanked1 || !w.example2En ? null : blankOut(w.example2En, w.word);
           const blanked = blanked1 ?? blanked2;
           if (!blanked) continue;
           // Chinese hint must translate the sentence actually blanked.
           const blankedZh = blanked1 ? w.example1Zh : w.example2Zh;
           const blankedEn = blanked1 ? w.example1En : w.example2En;
-          const distractors = uniqueDistractors(
-            w.word,
-            shuffle(
-              words.filter((x) => x.cefr === w.cefr && x.wordType === w.wordType && x.id !== w.id),
-            ).map((x) => x.word),
-          );
+          const distractors = wordDistractors(w);
           if (distractors.length < 3) continue;
           const options = shuffle([w.word, ...distractors]);
           questions.push({
-            kind: "word",
-            itemId: String(w.id),
+            kind: w.kind,
+            itemId: w.itemId,
             prompt: blanked,
             promptSub: blankedZh,
             options,
             answerIndex: options.indexOf(w.word),
             answerText: w.word,
             explanation: `${w.word}：${w.meaningsZh}。${blankedEn}（${blankedZh}）${w.tipZh ? ` ${w.tipZh}` : ""}`,
-            section: sectionOf("word"),
+            section: sectionOf(w.kind),
             speakText: "",
             referenceText: blankedEn,
           });
@@ -3940,9 +3227,9 @@ export const Actions = {
 
   logQuiz: defineAction({
     description:
-      "记录一道测验题（单词/词块/句型/冲刺知识题，含输入输出自评）：答对只记对错计数、不延长间隔；单词/词块/句型答错自动进生词本提前抽查，知识题计入今日测验与统计测验正确率但不进生词本（错题回专栏查阅）；口语写作造句随题保存。",
+      "记录一道测验或专项练习题（单词/词块/句型/自定义词条/冲刺知识题，含中文选词/读词填空、输入输出自评与随身听/听写/对对碰，quizType 分别为 listen/dictation/match）：答对只记对错计数、不延长间隔；答错自动进生词本提前抽查（自定义词条进其生词本），知识题计入今日测验与统计测验正确率但不进生词本（错题回专栏查阅）；口语写作造句随题保存。",
     request: z.object({
-      kind: z.enum(["word", "chunk", "pattern", "knowledge"]),
+      kind: z.enum(["word", "chunk", "pattern", "custom", "knowledge"]),
       itemId: z.string().min(1).max(80),
       quizType: z.string().min(1).max(20),
       correct: z.boolean(),
@@ -3985,8 +3272,18 @@ export const Actions = {
           ? wordById.get(Number(args.itemId))?.cefr
           : args.kind === "chunk"
             ? chunkById.get(args.itemId)?.cefr
-            : patternById.get(args.itemId)?.cefr;
-      if (!cefr) throw new Error("测验条目不在库中");
+            : args.kind === "pattern"
+              ? patternById.get(args.itemId)?.cefr
+              : undefined;
+      if (args.kind === "custom") {
+        const rows = await db
+          .select()
+          .from(schema.customItems)
+          .where(eq(schema.customItems.id, args.itemId));
+        if (!rows[0]) throw new Error("测验条目不在库中");
+      } else if (!cefr) {
+        throw new Error("测验条目不在库中");
+      }
       if (args.sentence?.trim()) {
         await saveSentence(ctx, args.kind, args.itemId, args.sentence);
       }
@@ -4005,12 +3302,19 @@ export const Actions = {
                   .from(schema.chunkProgress)
                   .where(eq(schema.chunkProgress.chunkId, args.itemId))
               )[0]
-            : (
-                await db
-                  .select()
-                  .from(schema.patternProgress)
-                  .where(eq(schema.patternProgress.patternId, args.itemId))
-              )[0];
+            : args.kind === "pattern"
+              ? (
+                  await db
+                    .select()
+                    .from(schema.patternProgress)
+                    .where(eq(schema.patternProgress.patternId, args.itemId))
+                )[0]
+              : (
+                  await db
+                    .select()
+                    .from(schema.customProgress)
+                    .where(eq(schema.customProgress.customId, args.itemId))
+                )[0];
       const now = new Date();
       let reflow = "";
       let nextInterval = prev?.intervalDays ?? 0;
@@ -4030,11 +3334,16 @@ export const Actions = {
               .update(schema.chunkProgress)
               .set({ correctCount: sql`${schema.chunkProgress.correctCount} + 1` })
               .where(eq(schema.chunkProgress.chunkId, args.itemId));
-          } else {
+          } else if (args.kind === "pattern") {
             await db
               .update(schema.patternProgress)
               .set({ correctCount: sql`${schema.patternProgress.correctCount} + 1` })
               .where(eq(schema.patternProgress.patternId, args.itemId));
+          } else {
+            await db
+              .update(schema.customProgress)
+              .set({ correctCount: sql`${schema.customProgress.correctCount} + 1` })
+              .where(eq(schema.customProgress.customId, args.itemId));
           }
         }
       } else {
@@ -4062,7 +3371,7 @@ export const Actions = {
             (!unlearned && grade === "again" && prev?.familiarity !== "known" ? 1 : 0),
           correctCount: prev?.correctCount ?? 0,
           wrongCount: (prev?.wrongCount ?? 0) + 1,
-          starred: 1,
+          starred: prev?.starred ?? 0,
           familiarity: "new" as const,
           confidence: srs.confidence,
           dueAt: srs.dueAt,
@@ -4098,7 +3407,7 @@ export const Actions = {
           } else {
             await db.insert(schema.chunkProgress).values(values);
           }
-        } else {
+        } else if (args.kind === "pattern") {
           const values = { patternId: args.itemId, ...common };
           if (prev) {
             await db
@@ -4107,6 +3416,16 @@ export const Actions = {
               .where(eq(schema.patternProgress.patternId, args.itemId));
           } else {
             await db.insert(schema.patternProgress).values(values);
+          }
+        } else {
+          const values = { customId: args.itemId, ...common };
+          if (prev) {
+            await db
+              .update(schema.customProgress)
+              .set(values)
+              .where(eq(schema.customProgress.customId, args.itemId));
+          } else {
+            await db.insert(schema.customProgress).values(values);
           }
         }
         reflow = `已进生词本（${grade === "hard" ? "模糊" : "忘了"}），${Math.round(srs.intervalDays)} 天后抽查`;
@@ -4128,6 +3447,314 @@ export const Actions = {
       });
       ctx.invalidateQueries();
       return { ok: true, reflow };
+    },
+  }),
+
+  getPracticeSet: defineAction({
+    description:
+      "专项练习取词（随身听/听写/对对碰共用）：按范围（全部词库/生词本/熟词本/某课程/某课程某单元）取条目，顺序为到期优先→生词本→课程顺序（全部词库时其后按新词队列价值分），含自定义词条与词块；句型只进随身听（听写/对对碰不取槽位句型并在说明中明示）。对对碰自动去重同词与同释义。只取词不写进度，记账走 logQuiz（quizType=listen/dictation/match）。",
+    request: z.object({
+      mode: z.enum(["listen", "dictation", "match"]),
+      count: z.number().int().min(2).max(60).default(10),
+      shuffle: z.boolean().default(false),
+      localDate,
+      tzOffsetMinutes,
+      scope: z
+        .object({
+          kind: z.enum(["all", "newbook", "knownbook", "course"]),
+          courseId: z.string().max(80).optional(),
+          unitId: z.string().max(120).optional(),
+        })
+        .optional(),
+    }),
+    response: z.object({
+      scopeNote: z.string(),
+      scopeLabel: z.string(),
+      totalInScope: z.number(),
+      items: z.array(
+        z.object({
+          kind: z.string(),
+          itemId: z.string(),
+          word: z.string(),
+          ipaUk: z.string(),
+          ipaUs: z.string(),
+          meaningsZh: z.string(),
+          meaning: z.string(),
+          exampleEn: z.string(),
+          exampleZh: z.string(),
+          cefr: z.string(),
+          familiarity: z.string().nullable(),
+          due: z.boolean(),
+          syllables: z.array(z.string()),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const settings = await loadSettings(ctx);
+      const { words, wordById, chunkById, patternById, phonicsByWordId } =
+        await dataset();
+      const firstSense = (m: string) => (m.split("|")[0] ?? m).trim();
+      const dueBefore = dueBeforeFor(args.localDate, args.tzOffsetMinutes ?? 0);
+      const wp = await db.select().from(schema.wordProgress);
+      const cp = await db.select().from(schema.chunkProgress);
+      const pp = await db.select().from(schema.patternProgress);
+      const xp = await db.select().from(schema.customProgress);
+      const xi = await db.select().from(schema.customItems);
+      const wordProg = new Map(wp.map((r) => [r.wordId, r]));
+      const chunkProg = new Map(cp.map((r) => [r.chunkId, r]));
+      const patternProg = new Map(pp.map((r) => [r.patternId, r]));
+      const customProg = new Map(xp.map((r) => [r.customId, r]));
+      const customById = new Map(xi.map((r) => [r.id, r]));
+
+      interface PracticeItem {
+        kind: string;
+        itemId: string;
+        word: string;
+        ipaUk: string;
+        ipaUs: string;
+        meaningsZh: string;
+        meaning: string;
+        exampleEn: string;
+        exampleZh: string;
+        cefr: string;
+        familiarity: string | null;
+        due: boolean;
+        syllables: string[];
+        tier: number;
+        dueMs: number;
+        order: number;
+      }
+      const progOf = (kind: string, itemId: string): AnyProgressRow | undefined =>
+        kind === "word"
+          ? wordProg.get(Number(itemId))
+          : kind === "chunk"
+            ? chunkProg.get(itemId)
+            : kind === "pattern"
+              ? patternProg.get(itemId)
+              : customProg.get(itemId);
+      const build = (
+        kind: string,
+        itemId: string,
+        order: number,
+        meaningOverride?: string | null,
+      ): PracticeItem | null => {
+        const prog = progOf(kind, itemId);
+        const due = isDue(prog, dueBefore);
+        const tier = due ? 0 : prog?.familiarity === "new" ? 1 : 2;
+        const base = {
+          kind,
+          itemId,
+          familiarity: prog?.familiarity ?? null,
+          due,
+          tier,
+          dueMs: prog?.dueAt?.getTime() ?? Number.MAX_SAFE_INTEGER,
+          order,
+        };
+        if (kind === "word") {
+          const w = wordById.get(Number(itemId));
+          if (!w || !firstSense(w.meaningsZh)) return null;
+          const phonics = phonicsByWordId.get(w.id);
+          const record = settings.accent === "en-US" ? phonics?.us : phonics?.uk;
+          return {
+            ...base,
+            word: w.word,
+            ipaUk: w.ipaUk,
+            ipaUs: w.ipaUs,
+            meaningsZh: meaningOverride || w.meaningsZh,
+            meaning: firstSense(meaningOverride || w.meaningsZh),
+            exampleEn: w.example1En,
+            exampleZh: w.example1Zh,
+            cefr: w.cefr,
+            syllables: (record?.syllables ?? []).map((s) => s.text),
+          };
+        }
+        if (kind === "chunk") {
+          const c = chunkById.get(itemId);
+          if (!c) return null;
+          const meanings = displayChunkMeanings(c.meaningsZh);
+          if (!firstSense(meanings)) return null;
+          return {
+            ...base,
+            word: c.chunk,
+            ipaUk: c.ipaUk,
+            ipaUs: c.ipaUs,
+            meaningsZh: meaningOverride || meanings,
+            meaning: firstSense(meaningOverride || meanings),
+            exampleEn: c.example1En,
+            exampleZh: c.example1Zh,
+            cefr: c.cefr,
+            syllables: [],
+          };
+        }
+        if (kind === "pattern") {
+          if (args.mode !== "listen") return null;
+          const pat = patternById.get(itemId);
+          if (!pat) return null;
+          const meanings = displayChunkMeanings(pat.meaningsZh);
+          if (!firstSense(meanings)) return null;
+          return {
+            ...base,
+            word: pat.pattern,
+            ipaUk: "",
+            ipaUs: "",
+            meaningsZh: meaningOverride || meanings,
+            meaning: firstSense(meaningOverride || meanings),
+            exampleEn: pat.example1En,
+            exampleZh: pat.example1Zh,
+            cefr: pat.cefr,
+            syllables: [],
+          };
+        }
+        const x = customById.get(itemId);
+        if (!x || !firstSense(x.meaningsZh)) return null;
+        return {
+          ...base,
+          word: x.word,
+          ipaUk: x.ipaUk,
+          ipaUs: x.ipaUs,
+          meaningsZh: meaningOverride || x.meaningsZh,
+          meaning: firstSense(meaningOverride || x.meaningsZh),
+          exampleEn: x.exampleEn,
+          exampleZh: x.exampleZh,
+          cefr: "自定义",
+          syllables: [],
+        };
+      };
+
+      const scope = args.scope;
+      let scopeLabel = "全部词库";
+      let pool: PracticeItem[] = [];
+      let skippedPatterns = 0;
+      if (scope?.kind === "course" && scope.courseId) {
+        const course = await getCourseRow(ctx, scope.courseId);
+        const refs = await courseRefs(ctx, course);
+        const inUnit = scope.unitId
+          ? refs.filter((r) => r.unitId === scope.unitId)
+          : refs;
+        scopeLabel =
+          scope.unitId && inUnit[0]?.unitTitle
+            ? `课程「${course.name}」${inUnit[0].unitTitle}`
+            : `课程「${course.name}」`;
+        const seen = new Set<string>();
+        inUnit.forEach((ref, i) => {
+          const key = `${ref.kind}:${ref.itemId}`;
+          if (seen.has(key)) return;
+          seen.add(key);
+          if (ref.kind === "pattern" && args.mode !== "listen") {
+            skippedPatterns += 1;
+            return;
+          }
+          const item = build(ref.kind, ref.itemId, i, ref.meaningOverride);
+          if (item) pool.push(item);
+        });
+      } else if (scope?.kind === "newbook" || scope?.kind === "knownbook") {
+        const want = scope.kind === "newbook" ? "new" : "known";
+        scopeLabel = scope.kind === "newbook" ? "生词本" : "熟词本";
+        let order = 0;
+        for (const r of wp) {
+          if (r.familiarity !== want) continue;
+          const item = build("word", String(r.wordId), order++);
+          if (item) pool.push(item);
+        }
+        for (const r of xp) {
+          if (r.familiarity !== want) continue;
+          const item = build("custom", r.customId, order++);
+          if (item) pool.push(item);
+        }
+        for (const r of cp) {
+          if (r.familiarity !== want) continue;
+          const item = build("chunk", r.chunkId, order++);
+          if (item) pool.push(item);
+        }
+        if (args.mode === "listen") {
+          for (const r of pp) {
+            if (r.familiarity !== want) continue;
+            const item = build("pattern", r.patternId, order++);
+            if (item) pool.push(item);
+          }
+        } else {
+          skippedPatterns = pp.filter((r) => r.familiarity === want).length;
+        }
+      } else {
+        // 全部词库：到期/生词本（含词块句型）打头，其后新词队列顺序，
+        // 再补已学词与词块，保证任何阶段都有可练的队列。
+        let order = 0;
+        const seen = new Set<string>();
+        const push = (item: PracticeItem | null) => {
+          if (!item) return;
+          const key = `${item.kind}:${item.itemId}`;
+          if (seen.has(key)) return;
+          seen.add(key);
+          pool.push(item);
+        };
+        for (const r of wp) {
+          if (isDue(r, dueBefore) || r.familiarity === "new") {
+            push(build("word", String(r.wordId), order++));
+          }
+        }
+        for (const r of xp) {
+          if (isDue(r, dueBefore) || r.familiarity === "new") {
+            push(build("custom", r.customId, order++));
+          }
+        }
+        for (const r of cp) {
+          if (isDue(r, dueBefore) || r.familiarity === "new") {
+            push(build("chunk", r.chunkId, order++));
+          }
+        }
+        if (args.mode === "listen") {
+          for (const r of pp) {
+            if (isDue(r, dueBefore) || r.familiarity === "new") {
+              push(build("pattern", r.patternId, order++));
+            }
+          }
+        }
+        for (const w of newWordCandidates(words, wordProg, settings.startCefr, settings.goalProfile)) {
+          push(build("word", String(w.id), order++));
+          if (pool.length >= 400) break;
+        }
+        if (pool.length < args.count) {
+          for (const w of words) {
+            push(build("word", String(w.id), order++));
+            if (pool.length >= 400) break;
+          }
+        }
+      }
+
+      pool.sort(
+        (a, b) =>
+          a.tier - b.tier ||
+          (a.tier === 0 ? a.dueMs - b.dueMs : 0) ||
+          a.order - b.order,
+      );
+      if (args.mode === "match") {
+        // 对对碰一局内同词/同释义只能出现一次，否则配对有双解。
+        const seenWord = new Set<string>();
+        const seenMeaning = new Set<string>();
+        pool = pool.filter((item) => {
+          const w = item.word.trim().toLowerCase();
+          const m = item.meaning.trim().toLowerCase();
+          if (seenWord.has(w) || seenMeaning.has(m)) return false;
+          seenWord.add(w);
+          seenMeaning.add(m);
+          return true;
+        });
+      }
+      const totalInScope = pool.length;
+      const picked = (args.shuffle ? shuffle(pool) : pool).slice(0, args.count);
+      const modeLabel =
+        args.mode === "listen" ? "随身听" : args.mode === "dictation" ? "听写" : "对对碰";
+      const scopeNote =
+        totalInScope === 0
+          ? `${scopeLabel} 里没有可练条目，换个范围`
+          : `${scopeLabel} · ${totalInScope} 条${skippedPatterns > 0 ? ` · ${skippedPatterns} 条句型不进${modeLabel}` : ""}`;
+      return {
+        scopeNote,
+        scopeLabel,
+        totalInScope,
+        items: picked.map(({ tier: _tier, dueMs: _dueMs, order: _order, ...rest }) => rest),
+      };
     },
   }),
 
@@ -4321,7 +3948,7 @@ export const Actions = {
           learnedWords: wp.filter((p) => p.reps > 0 || p.familiarity === "known").length,
           knownWords: wp.filter((p) => p.familiarity === "known").length,
           masteredWords: wp.filter((p) => p.familiarity === "known" && p.status === "mastered").length,
-          starredWords: wp.filter((p) => p.familiarity === "new").length,
+          starredWords: wp.filter((p) => p.starred !== 0).length,
           newBookWords: wp.filter((p) => p.familiarity === "new").length,
           knownBookWords: wp.filter((p) => p.familiarity === "known").length,
           newBookChunks: cp.filter((p) => p.familiarity === "new").length,
@@ -4428,6 +4055,30 @@ export const Actions = {
         if (prev) {
           await db.insert(schema.patternProgress).values({
             patternId: log.itemId,
+            status: prev.status as "learning" | "review" | "mastered" | "known",
+            ease: prev.ease as number,
+            intervalDays: prev.intervalDays as number,
+            reps: prev.reps as number,
+            lapses: prev.lapses as number,
+            correctCount: prev.correctCount as number,
+            wrongCount: prev.wrongCount as number,
+            starred: prev.starred as number,
+            familiarity: (prev.familiarity as "new" | "known" | null) ?? null,
+            confidence: (prev.confidence as Confidence | null) ?? null,
+            dueAt: revive(prev.dueAt),
+            scheduleVersion: (prev.scheduleVersion as number) ?? 0,
+            firstLearnedAt: revive(prev.firstLearnedAt),
+            lastReviewedAt: revive(prev.lastReviewedAt),
+            updatedAt: revive(prev.updatedAt) ?? new Date(),
+          });
+        }
+      } else if (log.kind === "custom") {
+        await db
+          .delete(schema.customProgress)
+          .where(eq(schema.customProgress.customId, log.itemId));
+        if (prev) {
+          await db.insert(schema.customProgress).values({
+            customId: log.itemId,
             status: prev.status as "learning" | "review" | "mastered" | "known",
             ease: prev.ease as number,
             intervalDays: prev.intervalDays as number,
@@ -4769,7 +4420,7 @@ export const Actions = {
                 ? ("learning" as const)
                 : ("review" as const),
           intervalDays: e.alignedIntervalDays,
-          starred: e.alignedFamiliarity === "new" ? 1 : 0,
+          starred: e.row.starred,
           familiarity: e.alignedFamiliarity,
           confidence: e.alignedFamiliarity ? e.confidence : null,
           dueAt: e.alignedDueAt,
@@ -4956,6 +4607,12 @@ export const Actions = {
         moduleProgress: (await db.select().from(schema.moduleProgress)).filter(
           (r) => r.moduleId !== "phonics-14",
         ),
+        courses: await db.select().from(schema.courses),
+        courseUnits: await db.select().from(schema.courseUnits),
+        courseItems: await db.select().from(schema.courseItems),
+        customItems: await db.select().from(schema.customItems),
+        customProgress: await db.select().from(schema.customProgress),
+        importBatches: await db.select().from(schema.importBatches),
       };
       return {
         filename: `english-learning-backup-${args.localDate}.json`,
@@ -4989,9 +4646,1102 @@ export const Actions = {
         db.delete(schema.courseLessons),
         db.delete(schema.courseState),
         db.delete(schema.moduleProgress),
+        db.delete(schema.customProgress),
+        db.delete(schema.sessionState),
       ]);
       ctx.invalidateQueries();
       return { ok: true };
     },
   }),
+  // ---------- 地基：统一评分 / 收藏 / 会话持久化 ----------
+
+  gradeItem: defineAction({
+    description:
+      "统一评分通道：kind=word/chunk/pattern/custom 共用置信调度与日志（忘了 1–3 天/模糊 3–5 天进生词本，记得 30 天起、秒懂 60 天起进熟词本），课程学习与自定义词条走这里，mode 记账来源（learn/review/chunk/pattern/course）。",
+    request: z.object({
+      kind: z.enum(["word", "chunk", "pattern", "custom"]),
+      id: z.string().min(1).max(80),
+      grade: gradeEnum,
+      mode: z.enum(["learn", "review", "chunk", "pattern", "course"]).default("course"),
+      depth: z.enum(["D1", "D2", "D3"]).optional(),
+      responseMs: z.number().int().min(0).max(3600000).optional(),
+      sentence: z.string().max(500).optional(),
+      requeue: z.boolean().optional(),
+      localDate,
+      tzOffsetMinutes,
+    }),
+    response: z.object({
+      progress: progressShape,
+      nextLabel: z.string(),
+      logId: z.number(),
+      gradePreviews: gradePreviewShape,
+    }),
+    async handler(ctx, args) {
+      return gradeItemCore(ctx, args);
+    },
+  }),
+
+  setItemStarred: defineAction({
+    description:
+      "收藏星标开关（与生熟本独立）：只写 starred 列，不改变 familiarity/置信/抽查排期；未学条目收藏会建一条 reps=0 的进度行，不进生熟本、不进到期队列。",
+    request: z.object({
+      kind: z.enum(["word", "chunk", "pattern", "custom"]),
+      id: z.string().min(1).max(80),
+      starred: z.boolean(),
+    }),
+    response: z.object({
+      starred: z.boolean(),
+      progress: progressShape.nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      const value = args.starred ? 1 : 0;
+      let saved: AnyProgressRow | undefined;
+      if (args.kind === "word") {
+        const wordId = Number(args.id);
+        const { wordById } = await dataset();
+        const word = wordById.get(wordId);
+        if (!word) throw new Error("词库中没有这个词");
+        const prev = (await db.select().from(schema.wordProgress).where(eq(schema.wordProgress.wordId, wordId)))[0];
+        [saved] = prev
+          ? await db.update(schema.wordProgress).set({ starred: value, updatedAt: now }).where(eq(schema.wordProgress.wordId, wordId)).returning()
+          : await db.insert(schema.wordProgress).values({ wordId, depth: defaultDepth(word.valueScore), starred: value, updatedAt: now }).returning();
+      } else if (args.kind === "chunk") {
+        const prev = (await db.select().from(schema.chunkProgress).where(eq(schema.chunkProgress.chunkId, args.id)))[0];
+        [saved] = prev
+          ? await db.update(schema.chunkProgress).set({ starred: value, updatedAt: now }).where(eq(schema.chunkProgress.chunkId, args.id)).returning()
+          : await db.insert(schema.chunkProgress).values({ chunkId: args.id, starred: value, updatedAt: now }).returning();
+      } else if (args.kind === "pattern") {
+        const prev = (await db.select().from(schema.patternProgress).where(eq(schema.patternProgress.patternId, args.id)))[0];
+        [saved] = prev
+          ? await db.update(schema.patternProgress).set({ starred: value, updatedAt: now }).where(eq(schema.patternProgress.patternId, args.id)).returning()
+          : await db.insert(schema.patternProgress).values({ patternId: args.id, starred: value, updatedAt: now }).returning();
+      } else {
+        const prev = (await db.select().from(schema.customProgress).where(eq(schema.customProgress.customId, args.id)))[0];
+        [saved] = prev
+          ? await db.update(schema.customProgress).set({ starred: value, updatedAt: now }).where(eq(schema.customProgress.customId, args.id)).returning()
+          : await db.insert(schema.customProgress).values({ customId: args.id, starred: value, updatedAt: now }).returning();
+      }
+      ctx.invalidateQueries();
+      return { starred: args.starred, progress: progressOut(saved) };
+    },
+  }),
+
+  getSessionState: defineAction({
+    description: "取学习/复习/测验会话快照（队列+位置+已答），刷新后恢复原位置；无快照返回 null。",
+    request: z.object({ key: z.string().min(1).max(80) }),
+    response: z.object({
+      stateJson: z.string().nullable(),
+      updatedAt: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.sessionState)
+        .where(eq(schema.sessionState.key, args.key));
+      const row = rows[0];
+      return {
+        stateJson: row?.stateJson ?? null,
+        updatedAt: row ? row.updatedAt.toISOString() : null,
+      };
+    },
+  }),
+
+  saveSessionState: defineAction({
+    description: "保存学习/复习/测验会话快照（队列+位置+已答），供刷新恢复。",
+    request: z.object({
+      key: z.string().min(1).max(80),
+      stateJson: z.string().max(2500000),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      const existing = await db
+        .select({ key: schema.sessionState.key })
+        .from(schema.sessionState)
+        .where(eq(schema.sessionState.key, args.key));
+      if (existing[0]) {
+        await db
+          .update(schema.sessionState)
+          .set({ stateJson: args.stateJson, updatedAt: now })
+          .where(eq(schema.sessionState.key, args.key));
+      } else {
+        await db.insert(schema.sessionState).values({
+          key: args.key,
+          stateJson: args.stateJson,
+          updatedAt: now,
+        });
+      }
+      return { ok: true };
+    },
+  }),
+
+  clearSessionState: defineAction({
+    description: "清除会话快照（学完一组或明确开始新一组时）。",
+    request: z.object({ key: z.string().min(1).max(80) }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.sessionState)
+        .where(eq(schema.sessionState.key, args.key));
+      return { ok: true };
+    },
+  }),
+
+
+  getStepOptions: defineAction({
+    description:
+      "五步闭环「选」步出题：单词/词块/自定义词条看英文选中文（干扰项同 CEFR 同主题或同类优先），句型按中文与例句提示选正确槽位框架（同组同类优先）。只出题不记账，结算统一走 gradeItem。",
+    request: z.object({
+      kind: z.enum(["word", "chunk", "pattern", "custom"]),
+      id: z.string().min(1).max(80),
+      answerMeaning: z.string().max(500).optional(),
+    }),
+    response: z.object({
+      prompt: z.string(),
+      promptSub: z.string(),
+      options: z.array(z.string()),
+      answerIndex: z.number(),
+      answerText: z.string(),
+      explanation: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { words, wordById, chunks, chunkById, patterns, patternById } =
+        await dataset();
+      const firstSense = (m: string) => (m.split("|")[0] ?? m).trim();
+      const normalize = (t: string) =>
+        t.trim().toLowerCase().replace(/\s+/g, " ").replace(/[。.!！?？]+$/, "");
+      const uniqueDistractors = (answer: string, candidates: string[]) => {
+        const seen = new Set([normalize(answer)]);
+        const out: string[] = [];
+        for (const c of candidates) {
+          const key = normalize(c);
+          if (!key || seen.has(key)) continue;
+          seen.add(key);
+          out.push(c);
+          if (out.length >= 3) break;
+        }
+        return out;
+      };
+      const finish = (
+        prompt: string,
+        promptSub: string,
+        answer: string,
+        distractors: string[],
+        explanation: string,
+      ) => {
+        const options = shuffle([answer, ...distractors]);
+        return {
+          prompt,
+          promptSub,
+          options,
+          answerIndex: options.indexOf(answer),
+          answerText: answer,
+          explanation,
+        };
+      };
+
+      if (args.kind === "word") {
+        const w = wordById.get(Number(args.id));
+        if (!w) throw new Error("词库中没有这个词");
+        const answer = firstSense(args.answerMeaning?.trim() || w.meaningsZh);
+        // A distractor that matches another sense of the same word would
+        // also be correct — exclude every sense of the target.
+        const targetSenses = new Set(
+          w.meaningsZh.split("|").map((s) => normalize(s)),
+        );
+        const usable = (x: Word) =>
+          x.id !== w.id &&
+          firstSense(x.meaningsZh) !== answer &&
+          !targetSenses.has(normalize(firstSense(x.meaningsZh)));
+        const distractors = uniqueDistractors(answer, [
+          ...shuffle(words.filter((x) => usable(x) && x.cefr === w.cefr && x.topic === w.topic)),
+          ...shuffle(words.filter((x) => usable(x) && x.cefr === w.cefr && x.topic !== w.topic)),
+          ...shuffle(words.filter((x) => usable(x) && x.cefr !== w.cefr)),
+        ].map((x) => firstSense(x.meaningsZh)));
+        return finish(
+          w.word,
+          w.cefr,
+          answer,
+          distractors,
+          `${w.word}：${args.answerMeaning?.trim() || w.meaningsZh}。${w.example1En}（${w.example1Zh}）`,
+        );
+      }
+      if (args.kind === "chunk") {
+        const c = chunkById.get(args.id);
+        if (!c) throw new Error("词块库中没有这一条");
+        const answer = firstSense(
+          displayChunkMeanings(args.answerMeaning?.trim() || c.meaningsZh),
+        );
+        const related = new Set(
+          [c.variantOf, ...chunks.filter((x) => x.variantOf === c.id).map((x) => x.id)].filter(Boolean),
+        );
+        const targetSenses = new Set(
+          displayChunkMeanings(c.meaningsZh)
+            .split("|")
+            .map((s) => normalize(s)),
+        );
+        const usable = (x: Chunk) =>
+          x.id !== c.id &&
+          !related.has(x.id) &&
+          firstSense(displayChunkMeanings(x.meaningsZh)) !== answer &&
+          !targetSenses.has(
+            normalize(firstSense(displayChunkMeanings(x.meaningsZh))),
+          );
+        const distractors = uniqueDistractors(answer, [
+          ...shuffle(chunks.filter((x) => usable(x) && x.category === c.category && x.subcategory === c.subcategory)),
+          ...shuffle(chunks.filter((x) => usable(x) && x.category === c.category && x.subcategory !== c.subcategory)),
+          ...shuffle(chunks.filter((x) => usable(x) && x.cefr === c.cefr)),
+          ...shuffle(chunks.filter(usable)),
+        ].map((x) => firstSense(displayChunkMeanings(x.meaningsZh))));
+        return finish(
+          c.chunk,
+          `${c.cefr} · ${c.category}`,
+          answer,
+          distractors,
+          `${c.chunk}：${displayChunkMeanings(args.answerMeaning?.trim() || c.meaningsZh)}。${c.example1En}（${c.example1Zh}）`,
+        );
+      }
+      if (args.kind === "pattern") {
+        const pat = patternById.get(args.id);
+        if (!pat) throw new Error("句型库中没有这一条");
+        const meaning = displayChunkMeanings(args.answerMeaning?.trim() || pat.meaningsZh);
+        const usable = (x: SentencePattern) =>
+          x.id !== pat.id &&
+          firstSense(displayChunkMeanings(x.meaningsZh)) !== firstSense(meaning);
+        const distractors = uniqueDistractors(pat.pattern, [
+          ...shuffle(patterns.filter((x) => usable(x) && x.group === pat.group && x.category === pat.category)),
+          ...shuffle(patterns.filter((x) => usable(x) && x.group === pat.group && x.category !== pat.category)),
+          ...shuffle(patterns.filter((x) => usable(x) && x.group !== pat.group)),
+        ].map((x) => x.pattern));
+        return finish(
+          firstSense(meaning),
+          pat.example1Zh ? `例：${pat.example1Zh}` : "",
+          pat.pattern,
+          distractors,
+          `${pat.pattern}：${meaning}。${pat.example1En}（${pat.example1Zh}）`,
+        );
+      }
+      const customRows = await db.select().from(schema.customItems);
+      const item = customRows.find((x) => x.id === args.id);
+      if (!item) throw new Error("自定义词条不存在");
+      const answer = firstSense(args.answerMeaning?.trim() || item.meaningsZh);
+      if (!answer) {
+        return {
+          prompt: item.word,
+          promptSub: "",
+          options: [],
+          answerIndex: -1,
+          answerText: "",
+          explanation: "",
+        };
+      }
+      const distractors = uniqueDistractors(answer, [
+        ...shuffle(customRows.filter((x) => x.id !== item.id && firstSense(x.meaningsZh) !== answer)).map((x) => firstSense(x.meaningsZh)),
+        ...shuffle(words.filter((x) => firstSense(x.meaningsZh) !== answer)).map((x) => firstSense(x.meaningsZh)),
+      ]);
+      return finish(
+        item.word,
+        "自定义",
+        answer,
+        distractors,
+        `${item.word}：${args.answerMeaning?.trim() || item.meaningsZh}${item.exampleEn ? `。${item.exampleEn}（${item.exampleZh}）` : ""}`,
+      );
+    },
+  }),
+
+  getDueDay: defineAction({
+    description:
+      "复习日历某一天的到期清单与练习队列：今天含逾期、未来某天只含当天到期（与今日到期/forecast30 同一判定，词/词块/句型三类）；items 为分组清单（上限 120 条，truncated 明示），queue 为五步练习卡（上限 80 条，今天走正式复习、未来为提前练习，结算重排下次抽查、不算正式抽查）。",
+    request: z.object({
+      date: localDate,
+      localDate,
+      tzOffsetMinutes,
+    }),
+    response: z.object({
+      date: z.string(),
+      isToday: z.boolean(),
+      counts: z.object({
+        words: z.number(),
+        chunks: z.number(),
+        patterns: z.number(),
+        total: z.number(),
+      }),
+      truncated: z.boolean(),
+      items: z.array(
+        z.object({
+          kind: z.string(),
+          itemId: z.string(),
+          title: z.string(),
+          meaningsZh: z.string(),
+          cefr: z.string(),
+          familiarity: z.string().nullable(),
+          confidence: z.string().nullable(),
+          dueAt: z.string().nullable(),
+        }),
+      ),
+      queue: z.array(
+        z.object({
+          kind: z.string(),
+          itemId: z.string(),
+          title: z.string(),
+          ipaUk: z.string(),
+          ipaUs: z.string(),
+          cefr: z.string(),
+          meaningsZh: z.string(),
+          exampleEn: z.string(),
+          exampleZh: z.string(),
+          example2En: z.string(),
+          example2Zh: z.string(),
+          facet: z.string(),
+          note: z.string().nullable(),
+          unitTitle: z.string(),
+          isNew: z.boolean(),
+          suggestedDepth: z.string(),
+          progress: progressShape.nullable(),
+          gradePreviews: gradePreviewShape,
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const maps = await loadProgressMaps(ctx);
+      const tz = args.tzOffsetMinutes ?? 0;
+      const isToday = args.date <= args.localDate;
+      const inBucket = (row: AnyProgressRow) => {
+        if (!isScheduled(row) || !row.dueAt) return false;
+        const dueLocalDate = new Date(row.dueAt.getTime() - tz * 60000)
+          .toISOString()
+          .slice(0, 10);
+        return isToday ? dueLocalDate <= args.localDate : dueLocalDate === args.date;
+      };
+      type Ref = { kind: "word" | "chunk" | "pattern"; itemId: string };
+      const refs: Ref[] = [
+        ...[...maps.word.entries()]
+          .filter(([, row]) => inBucket(row))
+          .map(([id]): Ref => ({ kind: "word", itemId: String(id) })),
+        ...[...maps.chunk.entries()]
+          .filter(([, row]) => inBucket(row))
+          .map(([id]): Ref => ({ kind: "chunk", itemId: id })),
+        ...[...maps.pattern.entries()]
+          .filter(([, row]) => inBucket(row))
+          .map(([id]): Ref => ({ kind: "pattern", itemId: id })),
+      ];
+      const progOf = (ref: Ref) => progressOf(ref, maps);
+      // 与复习队列同序：生词本优先，再按到期时间。
+      refs.sort(
+        (a, b) =>
+          (progOf(a)?.familiarity === "new" ? 0 : 1) -
+            (progOf(b)?.familiarity === "new" ? 0 : 1) ||
+          (progOf(a)?.dueAt?.getTime() ?? 0) -
+            (progOf(b)?.dueAt?.getTime() ?? 0),
+      );
+      const counts = {
+        words: refs.filter((r) => r.kind === "word").length,
+        chunks: refs.filter((r) => r.kind === "chunk").length,
+        patterns: refs.filter((r) => r.kind === "pattern").length,
+        total: refs.length,
+      };
+      const items = [];
+      for (const ref of refs.slice(0, 120)) {
+        const display = await resolveRefDisplay(
+          { ...ref, unitId: "", unitTitle: "", sortOrder: 0, note: null, meaningOverride: null },
+          maps,
+        );
+        if (!display) continue;
+        const row = progOf(ref);
+        items.push({
+          kind: ref.kind,
+          itemId: ref.itemId,
+          title: display.title,
+          meaningsZh: display.meaningsZh,
+          cefr: display.cefr,
+          familiarity: row?.familiarity ?? null,
+          confidence: confidenceOf(row),
+          dueAt: row?.dueAt ? row.dueAt.toISOString() : null,
+        });
+      }
+      const sentenceRows = await db.select().from(schema.userSentences);
+      const sentenceByKey = new Map(
+        sentenceRows.map((r) => [`${r.kind}:${r.itemId}`, r.sentence]),
+      );
+      const queue = [];
+      for (const ref of refs.slice(0, 80)) {
+        const display = await resolveRefDisplay(
+          { ...ref, unitId: "", unitTitle: "", sortOrder: 0, note: null, meaningOverride: null },
+          maps,
+        );
+        if (!display) continue;
+        const row = progOf(ref);
+        queue.push({
+          kind: ref.kind,
+          itemId: ref.itemId,
+          title: display.title,
+          ipaUk: display.ipaUk,
+          ipaUs: display.ipaUs,
+          cefr: display.cefr,
+          meaningsZh: display.meaningsZh,
+          exampleEn: display.exampleEn,
+          exampleZh: display.exampleZh,
+          example2En: display.example2En,
+          example2Zh: display.example2Zh,
+          facet: display.facet,
+          note: null,
+          unitTitle: isToday ? "今日到期" : `${args.date} 到期 · 提前练习`,
+          isNew: false,
+          suggestedDepth:
+            row && "depth" in row && typeof row.depth === "string"
+              ? row.depth
+              : ref.kind === "word"
+                ? defaultDepth(display.valueScore)
+                : "D2",
+          progress: withSentence(
+            progressOut(row),
+            sentenceByKey.get(`${ref.kind}:${ref.itemId}`),
+          ),
+          gradePreviews: gradePreviews(srsStateOf(row), display.cefr),
+        });
+      }
+      return {
+        date: args.date,
+        isToday,
+        counts,
+        truncated: refs.length > 120,
+        items,
+        queue,
+      };
+    },
+  }),
+
+  listCourseUnits: defineAction({
+    description:
+      "某课程的单元清单（测验范围选单元用）：单元 id/标题/总数/已学，口径与课程详情一致。",
+    request: z.object({ courseId: z.string().min(1).max(80) }),
+    response: z.object({
+      courseName: z.string(),
+      units: z.array(
+        z.object({
+          id: z.string(),
+          title: z.string(),
+          total: z.number(),
+          learned: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const course = await getCourseRow(ctx, args.courseId);
+      const refs = await courseRefs(ctx, course);
+      const maps = await loadProgressMaps(ctx);
+      const unitMap = new Map<
+        string,
+        { id: string; title: string; total: number; learned: number }
+      >();
+      for (const ref of refs) {
+        const unit = unitMap.get(ref.unitId) ?? {
+          id: ref.unitId,
+          title: ref.unitTitle,
+          total: 0,
+          learned: 0,
+        };
+        unit.total += 1;
+        const row = progressOf(ref, maps);
+        if (row && (row.reps > 0 || row.familiarity === "known")) {
+          unit.learned += 1;
+        }
+        unitMap.set(ref.unitId, unit);
+      }
+      return { courseName: course.name, units: [...unitMap.values()] };
+    },
+  }),
+
+  // ---------- 课程区：货架 / 详情 / 队列 / 导入导出 ----------
+
+  listCourses: defineAction({
+    description:
+      "课程货架：内置课（默认队列/CEFR 分层/目标画像/词块/句型）与自定义课程，含总数/已学/已掌握/生词本/到期/进度%/预计完成日期（引用与全局进度交集实时计算）、当前课程与在学课程每日量汇总。",
+    request: z.object({ localDate, tzOffsetMinutes }),
+    response: z.object({
+      courses: z.array(courseOutShape),
+      currentCourseId: z.string(),
+      activeDailyTotal: z.number(),
+    }),
+    async handler(ctx, args) {
+      await ensureBuiltinCourses(ctx);
+      const db = ctx.db<typeof schema>();
+      const settings = await loadSettings(ctx);
+      const rows = await db
+        .select()
+        .from(schema.courses)
+        .orderBy(asc(schema.courses.sortOrder), asc(schema.courses.createdAt));
+      const maps = await loadProgressMaps(ctx);
+      const dueBefore = dueBeforeFor(args.localDate, args.tzOffsetMinutes);
+      const courses = [];
+      for (const row of rows) {
+        const summary = await courseSummary(ctx, row, maps, args.localDate, dueBefore);
+        courses.push(courseOut(row, summary));
+      }
+      const currentCourseId = settings.currentCourseId ?? "builtin-default";
+      return {
+        courses,
+        currentCourseId,
+        activeDailyTotal: rows
+          .filter((r) => r.active !== 0 && r.archived === 0)
+          .reduce((sum, r) => sum + r.dailyAmount, 0),
+      };
+    },
+  }),
+
+  getCourseDetail: defineAction({
+    description:
+      "课程详情：课程汇总、单元列表（每单元总数/已学/到期）与选中单元的条目（基座引用+生熟/收藏/到期状态，课内释义覆盖只在本课显示）。",
+    request: z.object({
+      courseId: z.string().min(1).max(80),
+      unitId: z.string().max(120).optional(),
+      localDate,
+      tzOffsetMinutes,
+    }),
+    response: z.object({
+      course: courseOutShape,
+      units: z.array(
+        z.object({
+          id: z.string(),
+          title: z.string(),
+          total: z.number(),
+          learned: z.number(),
+          due: z.number(),
+        }),
+      ),
+      selectedUnitId: z.string(),
+      items: z.array(
+        z.object({
+          kind: z.string(),
+          itemId: z.string(),
+          title: z.string(),
+          ipaUk: z.string(),
+          ipaUs: z.string(),
+          cefr: z.string(),
+          meaningsZh: z.string(),
+          note: z.string().nullable(),
+          familiarity: z.string().nullable(),
+          confidence: z.string().nullable(),
+          starred: z.boolean(),
+          learned: z.boolean(),
+          dueAt: z.string().nullable(),
+        }),
+      ),
+      importBatchId: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const course = await getCourseRow(ctx, args.courseId);
+      const refs = await courseRefs(ctx, course);
+      const maps = await loadProgressMaps(ctx);
+      const dueBefore = dueBeforeFor(args.localDate, args.tzOffsetMinutes);
+      const summary = summarizeRefs(refs, maps, course.dailyAmount, args.localDate, dueBefore);
+      const unitMap = new Map<string, { id: string; title: string; total: number; learned: number; due: number }>();
+      for (const ref of refs) {
+        const unit = unitMap.get(ref.unitId) ?? {
+          id: ref.unitId, title: ref.unitTitle, total: 0, learned: 0, due: 0,
+        };
+        unit.total += 1;
+        const p = progressOf(ref, maps);
+        if (p && (p.reps > 0 || p.familiarity === "known")) unit.learned += 1;
+        if (isDue(p, dueBefore)) unit.due += 1;
+        unitMap.set(ref.unitId, unit);
+      }
+      const units = [...unitMap.values()];
+      // 默认选第一个还有未学条目的单元（同步推进的当前单元）
+      const defaultUnit =
+        units.find((u) => u.learned < u.total)?.id ?? units[0]?.id ?? "";
+      const selectedUnitId =
+        args.unitId && unitMap.has(args.unitId) ? args.unitId : defaultUnit;
+      const items = [];
+      for (const ref of refs.filter((r) => r.unitId === selectedUnitId).slice(0, 500)) {
+        const display = await resolveRefDisplay(ref, maps);
+        if (!display) continue;
+        const p = progressOf(ref, maps);
+        items.push({
+          kind: ref.kind,
+          itemId: ref.itemId,
+          title: display.title,
+          ipaUk: display.ipaUk,
+          ipaUs: display.ipaUs,
+          cefr: display.cefr,
+          meaningsZh: display.meaningsZh,
+          note: ref.note,
+          familiarity: p?.familiarity ?? null,
+          confidence: confidenceOf(p),
+          starred: (p?.starred ?? 0) !== 0,
+          learned: Boolean(p && (p.reps > 0 || p.familiarity === "known")),
+          dueAt: p?.dueAt ? p.dueAt.toISOString() : null,
+        });
+      }
+      const db = ctx.db<typeof schema>();
+      const batches = await db
+        .select()
+        .from(schema.importBatches)
+        .where(eq(schema.importBatches.courseId, course.id))
+        .orderBy(desc(schema.importBatches.createdAt));
+      const batch = batches.find((b) => b.undone === 0);
+      return {
+        course: courseOut(course, summary),
+        units,
+        selectedUnitId,
+        items,
+        importBatchId: batch?.id ?? null,
+      };
+    },
+  }),
+
+  updateCourse: defineAction({
+    description:
+      "更新课程设置：名称/每日量/学习模式（sync 按单元同步推进、quota 按每日量队列推进）/封面/归档/在学标记。内置课不可改名。",
+    request: z.object({
+      courseId: z.string().min(1).max(80),
+      name: z.string().trim().min(1).max(60).optional(),
+      dailyAmount: z.number().int().min(0).max(200).optional(),
+      mode: z.enum(["sync", "quota"]).optional(),
+      coverColor: z.string().max(20).optional(),
+      coverIcon: z.string().max(20).optional(),
+      archived: z.boolean().optional(),
+      active: z.boolean().optional(),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const course = await getCourseRow(ctx, args.courseId);
+      const db = ctx.db<typeof schema>();
+      const { courseId, archived, active, name, ...rest } = args;
+      await db
+        .update(schema.courses)
+        .set({
+          ...rest,
+          ...(name !== undefined && course.type === "custom" ? { name } : {}),
+          ...(archived !== undefined ? { archived: archived ? 1 : 0 } : {}),
+          ...(active !== undefined ? { active: active ? 1 : 0 } : {}),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.courses.id, courseId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  reorderCourse: defineAction({
+    description: "课程货架排序：与相邻课程交换位置（direction=up/down）。",
+    request: z.object({
+      courseId: z.string().min(1).max(80),
+      direction: z.enum(["up", "down"]),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      await ensureBuiltinCourses(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.courses)
+        .orderBy(asc(schema.courses.sortOrder), asc(schema.courses.createdAt));
+      const index = rows.findIndex((r) => r.id === args.courseId);
+      const swapIndex = args.direction === "up" ? index - 1 : index + 1;
+      const current = rows[index];
+      const neighbor = rows[swapIndex];
+      if (!current || !neighbor) return { ok: true };
+      const now = new Date();
+      await db.batch([
+        db.update(schema.courses).set({ sortOrder: neighbor.sortOrder, updatedAt: now }).where(eq(schema.courses.id, current.id)),
+        db.update(schema.courses).set({ sortOrder: current.sortOrder, updatedAt: now }).where(eq(schema.courses.id, neighbor.id)),
+      ]);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteCourse: defineAction({
+    description:
+      "删除自定义课程：只删课程与引用，不删全局进度与自定义词条。内置课程请用归档。",
+    request: z.object({ courseId: z.string().min(1).max(80) }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const course = await getCourseRow(ctx, args.courseId);
+      if (course.type === "builtin") throw new Error("内置课程不能删除，可以归档");
+      const db = ctx.db<typeof schema>();
+      const settings = await loadSettings(ctx);
+      await db.batch([
+        db.delete(schema.courseItems).where(eq(schema.courseItems.courseId, course.id)),
+        db.delete(schema.courseUnits).where(eq(schema.courseUnits.courseId, course.id)),
+        db.delete(schema.courses).where(eq(schema.courses.id, course.id)),
+      ]);
+      if (settings.currentCourseId === course.id) {
+        await db
+          .update(schema.settings)
+          .set({ currentCourseId: null, updatedAt: new Date() })
+          .where(eq(schema.settings.id, 1));
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  setCurrentCourse: defineAction({
+    description: "切换当前课程（今日页顶部课程卡）；传 null 回到默认内置队列课。",
+    request: z.object({ courseId: z.string().max(80).nullable() }),
+    response: z.object({ currentCourseId: z.string() }),
+    async handler(ctx, args) {
+      if (args.courseId) await getCourseRow(ctx, args.courseId);
+      const db = ctx.db<typeof schema>();
+      await loadSettings(ctx);
+      await db
+        .update(schema.settings)
+        .set({ currentCourseId: args.courseId, updatedAt: new Date() })
+        .where(eq(schema.settings.id, 1));
+      if (args.courseId) {
+        await db
+          .update(schema.courses)
+          .set({ active: 1, archived: 0, updatedAt: new Date() })
+          .where(eq(schema.courses.id, args.courseId));
+      }
+      ctx.invalidateQueries();
+      return { currentCourseId: args.courseId ?? "builtin-default" };
+    },
+  }),
+
+  getCourseQueue: defineAction({
+    description:
+      "按课程顺序取一组混合学习卡（词/词块/句型/自定义）：本课到期抽查优先，再按引用顺序取未学新条目（每日量为课程级；sync 模式只从当前单元取）。onlyCourseReview=false 时全局到期项排在最前。",
+    request: z.object({
+      courseId: z.string().min(1).max(80),
+      limit: z.number().int().min(1).max(200).optional(),
+      onlyCourseReview: z.boolean().optional(),
+      localDate,
+      tzOffsetMinutes,
+    }),
+    response: z.object({
+      courseName: z.string(),
+      dailyAmount: z.number(),
+      dueInCourse: z.number(),
+      dueGlobal: z.number(),
+      items: z.array(
+        z.object({
+          kind: z.string(),
+          itemId: z.string(),
+          title: z.string(),
+          ipaUk: z.string(),
+          ipaUs: z.string(),
+          cefr: z.string(),
+          meaningsZh: z.string(),
+          exampleEn: z.string(),
+          exampleZh: z.string(),
+          example2En: z.string(),
+          example2Zh: z.string(),
+          facet: z.string(),
+          note: z.string().nullable(),
+          unitTitle: z.string(),
+          isNew: z.boolean(),
+          suggestedDepth: z.string(),
+          progress: progressShape.nullable(),
+          gradePreviews: gradePreviewShape,
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const course = await getCourseRow(ctx, args.courseId);
+      const refs = await courseRefs(ctx, course);
+      const maps = await loadProgressMaps(ctx);
+      const db = ctx.db<typeof schema>();
+      const dueBefore = dueBeforeFor(args.localDate, args.tzOffsetMinutes);
+      const inCourse = new Set(refs.map((r) => `${r.kind}:${r.itemId}`));
+      const dueRefs = refs.filter((r) => isDue(progressOf(r, maps), dueBefore));
+      // 全局到期（不在本课）：可选排在最前
+      const globalDue: CourseRef[] = [];
+      if (args.onlyCourseReview === false) {
+        const pushGlobal = (kind: CourseRef["kind"], id: string, p: AnyProgressRow) => {
+          if (!inCourse.has(`${kind}:${id}`) && isDue(p, dueBefore)) {
+            globalDue.push({ kind, itemId: id, unitId: "", unitTitle: "全局到期", sortOrder: -1, note: null, meaningOverride: null });
+          }
+        };
+        for (const [id, p] of maps.word) pushGlobal("word", String(id), p);
+        for (const [id, p] of maps.chunk) pushGlobal("chunk", id, p);
+        for (const [id, p] of maps.pattern) pushGlobal("pattern", id, p);
+        for (const [id, p] of maps.custom) pushGlobal("custom", id, p);
+        globalDue.sort(
+          (a, b) =>
+            (progressOf(a, maps)?.dueAt?.getTime() ?? 0) -
+            (progressOf(b, maps)?.dueAt?.getTime() ?? 0),
+        );
+      }
+      let fresh = refs.filter((r) => {
+        const p = progressOf(r, maps);
+        return !p || (p.reps === 0 && p.familiarity !== "known");
+      });
+      if (course.mode === "sync" && fresh.length > 0) {
+        const currentUnit = fresh[0]?.unitId;
+        fresh = fresh.filter((r) => r.unitId === currentUnit);
+      }
+      const freshLimit = args.limit ?? course.dailyAmount;
+      const picked = [
+        ...globalDue.slice(0, 80).map((r) => ({ ref: r, isNew: false })),
+        ...dueRefs.map((r) => ({ ref: r, isNew: false })),
+        ...fresh.slice(0, freshLimit).map((r) => ({ ref: r, isNew: true })),
+      ];
+      const sentenceRows = await db.select().from(schema.userSentences);
+      const sentenceByKey = new Map(
+        sentenceRows.map((r) => [`${r.kind}:${r.itemId}`, r.sentence]),
+      );
+      const items = [];
+      for (const { ref, isNew } of picked) {
+        const display = await resolveRefDisplay(ref, maps);
+        if (!display) continue;
+        const p = progressOf(ref, maps);
+        items.push({
+          kind: ref.kind,
+          itemId: ref.itemId,
+          title: display.title,
+          ipaUk: display.ipaUk,
+          ipaUs: display.ipaUs,
+          cefr: display.cefr,
+          meaningsZh: display.meaningsZh,
+          exampleEn: display.exampleEn,
+          exampleZh: display.exampleZh,
+          example2En: display.example2En,
+          example2Zh: display.example2Zh,
+          facet: display.facet,
+          note: ref.note,
+          unitTitle: ref.unitTitle,
+          isNew,
+          suggestedDepth:
+            p && "depth" in p && typeof p.depth === "string"
+              ? p.depth
+              : ref.kind === "word"
+                ? defaultDepth(display.valueScore)
+                : "D2",
+          progress: withSentence(
+            progressOut(p),
+            sentenceByKey.get(`${ref.kind}:${ref.itemId}`),
+          ),
+          gradePreviews: gradePreviews(srsStateOf(p), display.cefr),
+        });
+      }
+      const dueGlobal =
+        [...maps.word.values(), ...maps.chunk.values(), ...maps.pattern.values(), ...maps.custom.values()]
+          .filter((p) => isDue(p, dueBefore)).length;
+      return {
+        courseName: course.name,
+        dailyAmount: course.dailyAmount,
+        dueInCourse: dueRefs.length,
+        dueGlobal,
+        items,
+      };
+    },
+  }),
+
+  previewCourseImport: defineAction({
+    description:
+      "导入向导第 2 步解析预览：支持纯词表、# Unit 标题分单元、词行带释义（空格/逗号/制表符）、结构化 JSON。返回总数/匹配基座/未匹配/课内重复/已学过/已在其他课程计数与逐条状态，未匹配带基座候选（词族/近形/词形变化）。",
+    request: z.object({ text: z.string().min(1).max(400000) }),
+    response: z.object({
+      name: z.string(),
+      summary: z.object({
+        total: z.number(),
+        matched: z.number(),
+        unmatched: z.number(),
+        duplicate: z.number(),
+        learned: z.number(),
+        inOtherCourses: z.number(),
+        units: z.number(),
+      }),
+      entries: z.array(
+        z.object({
+          index: z.number(),
+          unitTitle: z.string(),
+          term: z.string(),
+          meaning: z.string(),
+          kindHint: z.string(),
+          itemIdHint: z.string(),
+          status: z.string(),
+          matchedKind: z.string().nullable(),
+          matchedId: z.string().nullable(),
+          matchedTitle: z.string(),
+          learned: z.boolean(),
+          inOtherCourses: z.number(),
+          candidates: z.array(
+            z.object({
+              id: z.number(),
+              word: z.string(),
+              cefr: z.string(),
+              meaningsZh: z.string(),
+            }),
+          ),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      return importPreview(ctx, args.text);
+    },
+  }),
+
+  commitCourseImport: defineAction({
+    description:
+      "导入向导确认生成：按逐条决策（自动匹配/跳过/建自定义词条/手动匹配候选）与单元切分（按标题/每 N 条/不分）生成自定义课程，只写引用与新建自定义词条，不动已有进度；返回导入报告与可撤销的批次 id。",
+    request: z.object({
+      name: z.string().trim().min(1).max(60),
+      coverColor: z.string().max(20).default("blue"),
+      coverIcon: z.string().max(20).default("book"),
+      dailyAmount: z.number().int().min(1).max(200).default(12),
+      mode: z.enum(["sync", "quota"]).default("quota"),
+      unitMode: z.enum(["headings", "everyN", "none"]).default("headings"),
+      unitSize: z.number().int().min(1).max(200).default(20),
+      setCurrent: z.boolean().default(true),
+      decisions: z
+        .array(
+          z.object({
+            term: z.string().min(1).max(200),
+            meaning: z.string().max(500).default(""),
+            unitTitle: z.string().max(120).default(""),
+            action: z.enum(["auto", "skip", "custom", "match"]),
+            matchKind: z.string().max(20).optional(),
+            matchId: z.string().max(80).optional(),
+            ipaUk: z.string().max(80).optional(),
+            exampleEn: z.string().max(500).optional(),
+            exampleZh: z.string().max(500).optional(),
+          }),
+        )
+        .min(1)
+        .max(8000),
+    }),
+    response: z.object({
+      courseId: z.string(),
+      batchId: z.string(),
+      report: z.object({
+        total: z.number(),
+        imported: z.number(),
+        matched: z.number(),
+        createdCustom: z.number(),
+        reusedCustom: z.number(),
+        skipped: z.number(),
+        units: z.number(),
+      }),
+    }),
+    async handler(ctx, args) {
+      const result = await importCommit(ctx, args);
+      ctx.invalidateQueries();
+      return result;
+    },
+  }),
+
+  undoCourseImport: defineAction({
+    description:
+      "撤销一次导入：删除该课程与引用；本次新建的自定义词条若未被其他课程引用且没有学习进度一并删除，已有进度保留。全局进度不动。",
+    request: z.object({ batchId: z.string().min(1).max(80) }),
+    response: z.object({
+      ok: z.boolean(),
+      removedCustom: z.number(),
+      keptCustom: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const batches = await db
+        .select()
+        .from(schema.importBatches)
+        .where(eq(schema.importBatches.id, args.batchId));
+      const batch = batches[0];
+      if (!batch) throw new Error("没有这个导入批次");
+      if (batch.undone !== 0) throw new Error("这次导入已经撤销过了");
+      const createdIds = JSON.parse(batch.createdCustomIdsJson) as string[];
+      await db.batch([
+        db.delete(schema.courseItems).where(eq(schema.courseItems.courseId, batch.courseId)),
+        db.delete(schema.courseUnits).where(eq(schema.courseUnits.courseId, batch.courseId)),
+        db.delete(schema.courses).where(eq(schema.courses.id, batch.courseId)),
+      ]);
+      const settings = await loadSettings(ctx);
+      if (settings.currentCourseId === batch.courseId) {
+        await db
+          .update(schema.settings)
+          .set({ currentCourseId: null, updatedAt: new Date() })
+          .where(eq(schema.settings.id, 1));
+      }
+      let removedCustom = 0;
+      let keptCustom = 0;
+      const remainingRefs = await db.select().from(schema.courseItems);
+      for (const customId of createdIds) {
+        const referenced = remainingRefs.some(
+          (r) => r.kind === "custom" && r.itemId === customId,
+        );
+        const progress = (
+          await db
+            .select()
+            .from(schema.customProgress)
+            .where(eq(schema.customProgress.customId, customId))
+        )[0];
+        if (!referenced && (!progress || progress.reps === 0)) {
+          await db.delete(schema.customProgress).where(eq(schema.customProgress.customId, customId));
+          await db.delete(schema.customItems).where(eq(schema.customItems.id, customId));
+          removedCustom += 1;
+        } else {
+          keptCustom += 1;
+        }
+      }
+      await db
+        .update(schema.importBatches)
+        .set({ undone: 1 })
+        .where(eq(schema.importBatches.id, batch.id));
+      ctx.invalidateQueries();
+      return { ok: true, removedCustom, keptCustom };
+    },
+  }),
+
+  exportCourse: defineAction({
+    description:
+      "导出课程为 JSON：只含引用（kind+条目+单元顺序）与自定义词条内容，不含个人进度；导出文件可直接再导入得到同构课程。",
+    request: z.object({ courseId: z.string().min(1).max(80) }),
+    response: z.object({ filename: z.string(), json: z.string() }),
+    async handler(ctx, args) {
+      const course = await getCourseRow(ctx, args.courseId);
+      const refs = await courseRefs(ctx, course);
+      const maps = await loadProgressMaps(ctx);
+      const units: { title: string; items: Record<string, string>[] }[] = [];
+      const byUnit = new Map<string, (typeof units)[number]>();
+      for (const ref of refs) {
+        let unit = byUnit.get(ref.unitId);
+        if (!unit) {
+          unit = { title: ref.unitTitle, items: [] };
+          byUnit.set(ref.unitId, unit);
+          units.push(unit);
+        }
+        const display = await resolveRefDisplay(ref, maps);
+        if (!display) continue;
+        const item: Record<string, string> = {
+          kind: ref.kind,
+          itemId: ref.itemId,
+          term: display.title,
+        };
+        if (ref.kind === "custom") {
+          const custom = maps.customItems.get(ref.itemId);
+          if (custom) {
+            item.meaning = custom.meaningsZh;
+            if (custom.ipaUk) item.ipaUk = custom.ipaUk;
+            if (custom.exampleEn) item.exampleEn = custom.exampleEn;
+            if (custom.exampleZh) item.exampleZh = custom.exampleZh;
+          }
+        } else if (ref.meaningOverride) {
+          item.meaning = ref.meaningOverride;
+        }
+        unit.items.push(item);
+      }
+      const payload = {
+        app: "ying-yu-dan-ci-xue-xi-ying-yong",
+        kind: "course",
+        version: 1,
+        name: course.name,
+        units,
+      };
+      return {
+        filename: `course-${course.id}.json`,
+        json: JSON.stringify(payload, null, 2),
+      };
+    },
+  }),
+
 } satisfies ActionsModule;

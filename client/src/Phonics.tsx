@@ -1,6 +1,7 @@
 import { ChevronRight, Play } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { type ApiResponse, api } from "./api";
+import { openPhonemeCard } from "./phonemes-data";
 import {
 PronunciationRow,
 speak,
@@ -367,6 +368,7 @@ function PhonicsTools({
           role="group"
           aria-label={`${word} 字母块与音素对照`}
         >
+          <p className="w-full text-xs text-[var(--dim)]">点字母块看音素详情卡（要领 · 口型 · 举一反三）</p>
           {record.syllables.map((syl, si) => {
             const units =
               record.units?.filter((u) => u.syllable === si) ?? [];
@@ -396,13 +398,22 @@ function PhonicsTools({
                     type="button"
                     aria-label={
                       (unit.kind === "silent"
-                        ? `字母 ${unit.grapheme} 不发音`
-                        : `字母块 ${unit.grapheme} 读 /${unit.phonemes.join("")}/`) +
-                      (ruleLabel(unit.rule) ? `，规则：${ruleLabel(unit.rule)}` : "") +
-                      `，听音节 ${syl.text}`
+                        ? `字母 ${unit.grapheme} 不发音，听音节 ${syl.text}`
+                        : `字母块 ${unit.grapheme} 读 /${unit.phonemes.join("")}/，打开音素详情卡`) +
+                      (ruleLabel(unit.rule) ? `，规则：${ruleLabel(unit.rule)}` : "")
                     }
                     aria-pressed={isActive}
-                    onClick={() => speakSyllable(si)}
+                    onClick={() => {
+                      setActive(si);
+                      if (unit.kind === "silent" || unit.phonemes.length === 0) {
+                        speakSyllable(si);
+                      } else {
+                        openPhonemeCard(
+                          unit.phonemes[0] as string,
+                          unit.phonemes.slice(1),
+                        );
+                      }
+                    }}
                     className={`flex min-h-[52px] min-w-[44px] flex-col items-center justify-center rounded-[10px] border px-2 py-1.5 ${
                       unit.kind === "silent"
                         ? "border-dashed border-[var(--border)] bg-transparent"

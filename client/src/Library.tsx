@@ -18,6 +18,7 @@ import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
 import { WordPhonicsHeader } from "./Phonics";
+import { StarButton } from "./StarButton";
 import {
 Badge,
 CONFIDENCE_SHORT,
@@ -47,6 +48,7 @@ type Sort = "queue" | "due" | "alpha" | "value";
 type StatusFilter =
   | "all"
   | "new"
+  | "learned"
   | "learning"
   | "review"
   | "unmarked"
@@ -110,6 +112,7 @@ const KIND_LABELS: Record<Kind, string> = {
 const STATUS_OPTIONS: { value: StatusFilter; label: string }[] = [
   { value: "all", label: "全部状态" },
   { value: "new", label: "未学" },
+  { value: "learned", label: "已学" },
   { value: "learning", label: "学习中" },
   { value: "review", label: "复习中" },
   { value: "unmarked", label: "未标记" },
@@ -273,6 +276,7 @@ function LibraryRow({
           aria-hidden="true"
         />
       </button>
+      <StarButton kind={item.kind} id={item.id} starred={item.starred} title={item.title} />
       {canRemove && (
         <button
           type="button"
@@ -355,7 +359,7 @@ function PagedList({
             }),
     onSuccess: (_data, item) => {
       setNotice(
-        `已把「${item.title}」移出${BOOK_LABELS[removeBook]}；已排抽查日期保留，到期仍进复习队列，行内会显示未标记与抽查日。`,
+        `已移出${BOOK_LABELS[removeBook]}`,
       );
       queryClient.invalidateQueries({ queryKey: ["library"] });
       queryClient.invalidateQueries({ queryKey: ["home"] });
@@ -712,7 +716,9 @@ export function Library({
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [cefr, setCefr] = useState("");
   const [facet, setFacet] = useState("");
-  const [status, setStatus] = useState<StatusFilter>("all");
+  const [status, setStatus] = useState<StatusFilter>(
+    initialBook === "learned" ? "learned" : "all",
+  );
   const [depth, setDepth] = useState<"" | "D1" | "D2" | "D3">("");
   const [chunkType, setChunkType] = useState("");
   const [patternGroup, setPatternGroup] = useState<PatternGroup>("");
@@ -1268,7 +1274,7 @@ export function Library({
               framed
               removeBook={book}
               emptyTitle="没有匹配的单词"
-              emptyHint="换个关键词，或放宽筛选条件。"
+              emptyHint="换个关键词"
               onClear={clearAll}
               onOpenWord={onOpenWord}
               onOpenChunk={onOpenChunk}
@@ -1303,8 +1309,8 @@ export function Library({
           <>
             <p className="px-1 text-sm text-[var(--dim)]">
               {book !== "all"
-                ? `${KIND_LABELS[kind]}${BOOK_LABELS[book]} · 按抽查日临近排序，逾期置顶`
-                : `筛选结果 · 按${SORT_LABELS[sort]}排序`}
+                ? `${KIND_LABELS[kind]}${BOOK_LABELS[book]}`
+                : `按${SORT_LABELS[sort]}排序`}
             </p>
             <PagedList
               params={flatParams(kind)}
@@ -1321,12 +1327,12 @@ export function Library({
               emptyHint={
                 book === "newbook"
                   ? kind === "word"
-                    ? "学习时在底部四格点忘了/模糊，词会自动进生词本出现在这里并优先排进学习。"
-                    : `练习时在底部四格点忘了/模糊，${KIND_LABELS[kind]}会自动进生词本出现在这里。`
+                    ? "点忘了/模糊进生词本"
+                    : "点忘了/模糊进生词本"
                   : book === "knownbook"
                     ? kind === "word"
-                      ? "学习时在底部四格点记得/秒懂，词会自动进熟词本出现在这里并按间隔抽查。"
-                      : `练习时在底部四格点记得/秒懂，${KIND_LABELS[kind]}会自动进熟词本出现在这里并按间隔抽查。`
+                      ? "点记得/秒懂进熟词本"
+                      : "点记得/秒懂进熟词本"
                     : "换个关键词，或放宽筛选条件。"
               }
               onClear={filtering ? clearAll : undefined}
@@ -1336,7 +1342,7 @@ export function Library({
             />
           </>
         ) : overview.isPending ? (
-          <Loading text="正在整理词库…" />
+          <Loading />
         ) : overview.error ? (
           <ErrorState
             message={overview.error.message}
@@ -1470,13 +1476,6 @@ export function Library({
                 </GroupCard>
               );
             })}
-            <p className="px-1 pt-1 text-center text-xs leading-relaxed text-[var(--dim)]">
-              {kind === "word"
-                ? "组内按学习队列（价值分）顺序 · 主题与词型在「筛选」里选 · 右侧生/熟颜色即置信度，浅色为未标记"
-                : kind === "chunk"
-                  ? "组内按核心动词家族聚合（take/get/make…同头词相邻）· 黄色槽位为填空处 · 生/熟颜色即置信度"
-                  : "搭配句型按词块分类、语法句型按语法类别分组，组内 CEFR 由低到高 · 黄色槽位为填空处（something/doing/do…）· 生/熟颜色即置信度"}
-            </p>
           </>
         )}
       </div>
@@ -1491,9 +1490,7 @@ export function Library({
         {detail ?? (
           <div className="mt-16 rounded-[20px] bg-[var(--surface)] p-8 text-center">
             <p className="text-lg font-semibold">词条详情</p>
-            <p className="mx-auto mt-1.5 max-w-xs text-sm leading-relaxed text-[var(--dim)]">
-              点左侧列表里的单词、词块或句型，这里会显示释义、例句和底部四格，不用跳页。
-            </p>
+            <p className="mx-auto mt-1.5 max-w-xs text-sm text-[var(--dim)]">点左侧条目查看</p>
           </div>
         )}
       </aside>
@@ -1572,9 +1569,7 @@ export function Library({
                 {sheetTotal === undefined
                   ? "正在计算结果…"
                   : `共 ${sheetTotal.toLocaleString()} 条结果`}
-                {" · 与生熟胶囊、搜索叠加"}
-                {book !== "all" && ` · 当前在${BOOK_LABELS[book]}`}
-                {searching && " · 搜索跨单词、词块与句型"}
+                {book !== "all" && ` · ${BOOK_LABELS[book]}`}
               </p>
             </div>
             <div className="hairline-t min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-safe">
@@ -1693,9 +1688,6 @@ export function Library({
                     label: o.label,
                   }))}
                 />
-                <p className="px-4 text-[13px] leading-relaxed text-[var(--dim)]">
-                  筛选即时生效，点「完成」或下滑关闭即可查看结果。
-                </p>
               </div>
             </div>
           </div>
@@ -1725,7 +1717,6 @@ export function WordDetail({
     queryFn: () => api.getWord({ wordId }),
   });
   const [notice, setNotice] = useState("");
-  const [confirmReset, setConfirmReset] = useState(false);
   const [lastLog, setLastLog] = useState<number | null>(null);
   const setState = useMutation({
     mutationFn: (args: {
@@ -1735,23 +1726,23 @@ export function WordDetail({
       api.setWordState({ wordId, ...args, localDate: todayLocal(), context: "manual" }),
     onSuccess: (data, args) => {
       const labels: Record<string, string> = {
-        unknown: "已进生词本（忘了，置信低），未学词优先排进学习队列",
-        unsure: "已进生词本（模糊，置信中低），未学词优先排进学习队列",
-        star: "已加入生词本（置信中低，3 天后抽查），未学词优先排进学习队列",
-        unstar: "已移出生词本，已排抽查日期不变",
-        known: "已进熟词本（记得，待确认，置信中高）",
-        master: "已进熟词本（秒懂，已确认，置信高）",
-        unmark: "已移出熟词本，已排抽查日期不变",
-        reset: "进度已重置，可撤销恢复",
-        depth: "学习深度已更新",
+        unknown: "已进生词本",
+        unsure: "已进生词本",
+        star: "已进生词本",
+        unstar: "已移出生词本",
+        known: "已进熟词本",
+        master: "已进熟词本",
+        unmark: "已移出熟词本",
+        reset: "进度已重置",
+        depth: "深度已更新",
       };
       setNotice(
         data.progress && ["star", "known", "master", "unknown", "unsure"].includes(args.action)
-          ? `${labels[args.action] ?? "已更新"}（当前间隔 ${data.progress.intervalDays} 天，下次抽查 ${
+          ? `${labels[args.action] ?? "已更新"} · 下次 ${
               data.progress.dueAt
                 ? new Date(data.progress.dueAt).toLocaleDateString("zh-CN")
                 : "—"
-            }）`
+            }`
           : (labels[args.action] ?? "已更新"),
       );
       setLastLog(data.logId > 0 ? data.logId : null);
@@ -1854,7 +1845,11 @@ export function WordDetail({
               hint="点选即改状态 · 点当前档延排期 · 升档不缩短、降档不延后抽查日"
             />
           </div>
-          <div className="mt-2.5 flex flex-wrap gap-2">
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1 rounded-[14px] bg-[var(--surface)] px-2 py-1 text-sm font-medium">
+              <StarButton kind="word" id={String(wordId)} starred={data.data.progress?.starred ?? false} title={data.data.word.word} />
+              收藏
+            </span>
             {data.data.progress?.familiarity && (
               <button
                 type="button"
@@ -1870,38 +1865,15 @@ export function WordDetail({
                 移出{data.data.progress.familiarity === "new" ? "生词本" : "熟词本"}（抽查日期不变）
               </button>
             )}
-            {data.data.progress && !confirmReset && (
+            {data.data.progress && (
               <button
                 type="button"
                 disabled={setState.isPending}
-                onClick={() => setConfirmReset(true)}
+                onClick={() => setState.mutate({ action: "reset" })}
                 className="min-h-12 rounded-[14px] bg-[var(--surface)] px-4 py-2.5 text-sm font-semibold text-[var(--danger)] disabled:opacity-50"
               >
-                重置进度
+                重置进度（可撤销）
               </button>
-            )}
-            {data.data.progress && confirmReset && (
-              <span className="flex flex-wrap items-center gap-2 rounded-[14px] bg-[var(--danger-soft)] px-3 py-2 text-sm text-[var(--danger)]" role="alert">
-                确认重置？生熟状态与抽查排期会清空，重置后可撤销。
-                <button
-                  type="button"
-                  disabled={setState.isPending}
-                  onClick={() => {
-                    setConfirmReset(false);
-                    setState.mutate({ action: "reset" });
-                  }}
-                  className="min-h-11 rounded-[10px] bg-[var(--danger-fill)] px-3 py-2 font-semibold text-white disabled:opacity-50"
-                >
-                  确认重置
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmReset(false)}
-                  className="min-h-11 rounded-[10px] bg-[var(--surface)] px-3 py-2 font-semibold text-[var(--text)]"
-                >
-                  取消
-                </button>
-              </span>
             )}
           </div>
 
@@ -1934,8 +1906,8 @@ export function WordDetail({
                     data.data.progress.dueAt
                       ? ` · 下次复习 ${new Date(data.data.progress.dueAt).toLocaleDateString("zh-CN")}`
                       : ""
-                  }${data.data.progress.legacySchedule ? " · 旧排期：这是新模型前的间隔，实际抽查日以上面日期为准；可在「我的」预览后一次性对齐新模型" : ""}`
-                : "还没有学过这个词。它会按价值分队列在新词中出现；用上方四格点忘了/模糊进生词本会优先排到前面，点秒懂可直接进熟词本。"}
+                  }${data.data.progress.legacySchedule ? " · 旧排期" : ""}`
+                : "还没有学过"}
             </p>
             {data.data.progress?.mySentence && (
               <div className="mt-3">

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Eye } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type ApiResponse } from "./api";
 import {
 Badge,
@@ -21,9 +21,11 @@ type SubmitResult = ApiResponse<typeof api, "submitDiagnostic">;
 export function Diagnostic({
   onExit,
   onStartLearning,
+  onStartCourse,
 }: {
   onExit: () => void;
   onStartLearning: () => void;
+  onStartCourse?: (courseId: string) => void;
 }) {
   const queryClient = useQueryClient();
   const data = useQuery({
@@ -52,6 +54,18 @@ export function Diagnostic({
     "submitChunkDiagnostic"
   > | null>(null);
 
+  const recordRef = useRef<(a: Answer) => void>(() => undefined);
+  useEffect(() => {
+    if (phase !== "words" || pendingRating !== "不会") return;
+    const item = data.data?.items[index];
+    if (!item) return;
+    const wordId = item.wordId;
+    const timer = window.setTimeout(() => {
+      recordRef.current({ wordId, rating: "不会", correct: false });
+    }, 1100);
+    return () => window.clearTimeout(timer);
+  }, [phase, pendingRating, index, data.data]);
+
   useEffect(() => {
     if (data.data && answers.size === 0 && data.data.savedAnswers.length > 0) {
       const map = new Map<number, Answer>();
@@ -78,9 +92,9 @@ export function Diagnostic({
   });
 
   const submit = useMutation({
-    mutationFn: () =>
+    mutationFn: (list?: Answer[]) =>
       api.submitDiagnostic({
-        answers: [...answers.values()].map((a) => ({
+        answers: (list ?? [...answers.values()]).map((a) => ({
           wordId: a.wordId,
           rating: a.rating,
           correct: a.correct === true,
@@ -95,6 +109,25 @@ export function Diagnostic({
       queryClient.invalidateQueries({ queryKey: ["diagnostic"] });
     },
     onError: (e) => setNotice(`提交失败：${e.message}`),
+  });
+
+  // 诊断推荐对应内置 CEFR 课程：一键加入在学 + 设为当前 + 同步起始层，
+  // 然后直接进课程学习（setCurrentCourse 服务端同时置 active/取消归档）。
+  const joinRecommended = useMutation({
+    mutationFn: async (cefr: string) => {
+      await api.updateSettings({
+        startCefr: cefr as "A1" | "A2" | "B1" | "B2" | "C1" | "C2",
+      });
+      await api.setCurrentCourse({ courseId: `cefr-${cefr}` });
+      return cefr;
+    },
+    onSuccess: (cefr) => {
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+      queryClient.invalidateQueries({ queryKey: ["courses"] });
+      if (onStartCourse) onStartCourse(`cefr-${cefr}`);
+      else onStartLearning();
+    },
+    onError: (e) => setNotice(`加入推荐课程失败：${e.message}`),
   });
 
   const applyStart = useMutation({
@@ -167,6 +200,11 @@ export function Diagnostic({
     setAnswers(next);
     setPendingRating(null);
     saveProgress.mutate([...next.values()]);
+    // Last answer submits by itself — no extra 「查看结果」 tap.
+    if (next.size >= items.length) {
+      submit.mutate([...next.values()]);
+      return;
+    }
     const nextIndex = items.findIndex((item, i) => i > index && !next.has(item.wordId));
     if (nextIndex !== -1) setIndex(nextIndex);
     else {
@@ -175,19 +213,15 @@ export function Diagnostic({
     }
   };
 
+  recordRef.current = recordAnswer;
   if (phase === "intro") {
     return (
       <div className="mx-auto w-full max-w-[720px] px-4 sm:px-6 lg:max-w-[840px] lg:px-8 pb-10 md:pb-12">
         {header}
         <div className="rounded-[20px] bg-[var(--surface)] p-5 md:p-8">
-          <p className="text-lg font-semibold">先测出你的起步层，再开始学</p>
-          <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-            180 个词，A1–C2 每层抽 30 个，顺序已打散。看到词先凭直觉选「会 / 眼熟 / 不会」，再对照释义判断自己说对没有。
-            提交时按结果落库：会且答对进熟词本待确认（记得，30 天后抽查），眼熟进生词本（模糊，3–5 天），不会进生词本（忘了，1–3 天）；
-            已评分过的词不覆盖。约 10–15 分钟，可以中断，下次继续。
-          </p>
-          <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-            结果会算出每层正确率、估算已识词量，并建议新词队列的起始层——避免从太简单的词重背，也避免一上来就啃 C1。
+          <p className="text-lg font-semibold">测起步层</p>
+          <p className="mt-2 text-sm text-[var(--dim)]">
+            180 词 · 先选会/眼熟/不会，再对照释义 · 约 10 分钟，可中断
           </p>
           {data.data.lastChunkCheck && (
             <p className="mt-3 rounded-[14px] bg-[var(--fill)] p-3.5 text-sm text-[var(--dim)]">
@@ -198,7 +232,7 @@ export function Diagnostic({
           )}
           {answers.size > 0 && !allAnswered && (
             <p className="mt-3 rounded-[14px] bg-[var(--amber-soft)] p-3.5 text-sm text-[var(--amber)]">
-              上次已答 {answers.size} / {items.length}，可以接着做。
+              已答 {answers.size} / {items.length}
             </p>
           )}
           <div className="mt-5 flex flex-col gap-2">
@@ -207,7 +241,7 @@ export function Diagnostic({
               onClick={() => setPhase("words")}
               className="rounded-[14px] bg-[var(--accent)] py-3 font-semibold text-[var(--on-accent)]"
             >
-              {answers.size > 0 ? "继续单词诊断" : "开始单词诊断（180 词）"}
+              {answers.size > 0 ? "继续诊断" : "开始诊断"}
             </button>
             <button
               type="button"
@@ -221,7 +255,7 @@ export function Diagnostic({
               }}
               className="rounded-[14px] bg-[var(--fill)] py-3 font-semibold"
             >
-              词块 pattern 自检（30 条）
+              词块自检（30 条）
             </button>
             {answers.size > 0 && (
               <button
@@ -254,9 +288,7 @@ export function Diagnostic({
             <p className="text-lg font-semibold">词块自检完成</p>
             <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
               30 条里能套 pattern 造句 {chunkScore.can} 条
-              {chunkScore.can < 15
-                ? "——词块值得每天练一组，表达脚手架先搭起来。"
-                : "——表达脚手架不错，继续用每日词块保持手感。"}
+              {chunkScore.can < 15 ? "，建议每天练一组" : "，不错"}
               {submitChunks.isPending && " 正在保存结果…"}
               {chunkResult &&
                 ` 结果已保存：建议每日词块 ${chunkResult.suggestedChunkDaily} 条（当前设置 ${chunkResult.currentChunkDaily} 条）${
@@ -379,9 +411,9 @@ export function Diagnostic({
           <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
             180 词答对 {result.correct} 个。建议新词从{" "}
             <span className="font-semibold text-[var(--accent)]">{result.suggestedStart}</span>{" "}
-            层开始——这是第一个正确率低于 85% 的层，往下是巩固区，往上是拉伸区。
+            层开始。
             {(result.markedKnown > 0 || result.markedNew > 0) &&
-              `已按诊断落库：${result.markedKnown} 个进熟词本待确认（记得，30 天后抽查），${result.markedNew} 个进生词本（眼熟按模糊 3–5 天、不会按忘了 1–3 天，会优先排进新词队列）${result.skipped > 0 ? `；${result.skipped} 个已评分过的词未覆盖` : ""}。`}
+              `已落库：熟词本 ${result.markedKnown} · 生词本 ${result.markedNew}${result.skipped > 0 ? ` · 未覆盖 ${result.skipped}` : ""}`}
           </p>
           <div className="mt-5 space-y-3">
             {result.perLevel.map((level) => (
@@ -405,23 +437,31 @@ export function Diagnostic({
           <div className="mt-6 flex flex-col gap-2">
             <button
               type="button"
-              disabled={applyStart.isPending}
-              onClick={() => applyStart.mutate(result.suggestedStart)}
+              disabled={joinRecommended.isPending}
+              onClick={() => joinRecommended.mutate(result.suggestedStart)}
+              aria-label={`加入在学并设为当前课程 CEFR ${result.suggestedStart} 词层，开始学习`}
               className="rounded-[14px] bg-[var(--accent)] py-3 font-semibold text-[var(--on-accent)] disabled:opacity-50"
             >
-              从 {result.suggestedStart} 层开始学新词
+              {joinRecommended.isPending
+                ? "正在加入…"
+                : `加入「CEFR ${result.suggestedStart}」并开始学`}
+            </button>
+            <button
+              type="button"
+              disabled={applyStart.isPending}
+              onClick={() => applyStart.mutate(result.suggestedStart)}
+              className="rounded-[14px] bg-[var(--fill)] py-3 font-semibold disabled:opacity-50"
+            >
+              只从 {result.suggestedStart} 层开始学新词
             </button>
             <button
               type="button"
               onClick={onExit}
               className="rounded-[14px] bg-[var(--fill)] py-3 font-semibold"
             >
-              先回今日看看
+              回今日
             </button>
           </div>
-          <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">
-            起始层随时可以在「我的 → 学习设置」里改；低层词也不会消失，词库里随时能查、能进生词本或熟词本。
-          </p>
         </div>
       </div>
     );
@@ -444,7 +484,7 @@ export function Diagnostic({
             <span className="text-[15px] leading-snug">
               把诊断结果写入生/熟词本
               <span className="block text-[13px] text-[var(--dim)]">
-                会且答对进熟词本（30 天抽查）· 眼熟进生词本（模糊 3–5 天）· 不会进生词本（忘了 1–3 天）；关掉只记录结果
+                答对进熟词本 · 眼熟/不会进生词本
               </span>
             </span>
             <Switch
@@ -456,7 +496,7 @@ export function Diagnostic({
           <button
             type="button"
             disabled={submit.isPending}
-            onClick={() => submit.mutate()}
+            onClick={() => submit.mutate(undefined)}
             className="mt-5 rounded-[14px] bg-[var(--accent)] px-6 py-3 font-semibold text-[var(--on-accent)] disabled:opacity-50"
           >
             {submit.isPending ? "正在计算…" : "查看诊断结果"}
@@ -465,7 +505,7 @@ export function Diagnostic({
       ) : current ? (
         <article className="mt-4 rounded-[20px] bg-[var(--surface)] p-5 md:p-8">
           <p className="text-sm text-[var(--dim)]">
-            第 {index + 1} 题 · 先凭直觉判断，不要查
+            第 {index + 1} 题
           </p>
           <h1 className="headword mt-2 text-4xl font-bold md:text-5xl">{current.word}</h1>
           <div className="mt-2.5">
@@ -513,19 +553,13 @@ export function Diagnostic({
             <div className="mt-5 hairline-t pt-4">
               <p className="text-[17px] font-medium leading-relaxed">{current.meaningsZh}</p>
               {pendingRating === "不会" ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    recordAnswer({ wordId: current.wordId, rating: "不会", correct: false })
-                  }
-                  className="mt-5 w-full rounded-[14px] bg-[var(--accent)] py-3 font-semibold text-[var(--on-accent)]"
-                >
-                  记下了，下一题
-                </button>
+                <p className="mt-4 text-sm text-[var(--dim)]" aria-live="polite">
+                  已记不会
+                </p>
               ) : (
                 <>
                   <p className="mt-3 text-sm text-[var(--dim)]">
-                    你刚才想的意思，和这个对得上吗？
+                    对得上吗？
                   </p>
                   <div className="mt-2 grid grid-cols-2 gap-2">
                     <button

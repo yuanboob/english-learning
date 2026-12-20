@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BookOpen, Clock, Download, Flame, History, Layers, Split, Volume2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
 Bar,
 BarChart,
@@ -11,7 +11,9 @@ XAxis,
 } from "recharts";
 import { api } from "./api";
 import sourceZipUrl from "./assets/english-learning-app-source.zip";
+import { FinishPlanner, ReviewCalendar } from "./Dashboard";
 import { PlanSection } from "./Modules";
+import { useTransientNotice } from "./session";
 import {
 ACCENT_META,
 Badge,
@@ -132,17 +134,14 @@ function LegacyAndExport({ onNotice }: { onNotice: (text: string) => void }) {
           </p>
         ) : preview.data.total === 0 ? (
           <p className="text-sm leading-relaxed text-[var(--dim)]">
-            没有旧排期：全部抽查间隔都已是当前模型（忘了 1–3 天 · 模糊 3–5 天 · 记得
-            30 天起 · 秒懂 60 天起）。
+            没有旧排期
           </p>
         ) : (
           <>
             <p className="text-sm leading-relaxed text-[var(--dim)]">
               有 <strong className="text-[var(--text)]">{preview.data.total} 条</strong>
               旧排期（单词 {preview.data.words} · 词块 {preview.data.chunks} · 句型{" "}
-              {preview.data.patterns}）：这是新模型前的间隔，词库与详情已标「旧排期」，
-              实际抽查日以列表日期为准，不会静默改写。对齐会保留原决策日，只把间隔换算为
-              当前置信档标准间隔：抽查日延后 {preview.data.later} 条、提前{" "}
+              {preview.data.patterns}）。对齐后抽查日延后 {preview.data.later} 条、提前{" "}
               {preview.data.earlier} 条、不变 {preview.data.same} 条
               {preview.data.immediateDue > 0
                 ? `，其中 ${preview.data.immediateDue} 条对齐后立即到期`
@@ -173,15 +172,14 @@ function LegacyAndExport({ onNotice }: { onNotice: (text: string) => void }) {
                 onClick={() => setConfirmAlign(true)}
                 className="min-h-12 w-full rounded-[14px] bg-[var(--accent-soft)] px-4 py-2.5 font-semibold text-[var(--accent)]"
               >
-                预览已确认，对齐这 {preview.data.total} 条旧排期
+                对齐这 {preview.data.total} 条
               </button>
             ) : (
               <div
                 className="rounded-[14px] bg-[var(--amber-soft)] p-3.5 text-sm leading-relaxed text-[var(--amber)]"
                 role="alert"
               >
-                确认对齐 {preview.data.total} 条？每条会写日志保存对齐前快照，
-                整批可撤销；设置与其它进度不动。
+                确认对齐 {preview.data.total} 条？整批可撤销。
                 <span className="mt-2 flex gap-2">
                   <button
                     type="button"
@@ -238,7 +236,7 @@ function SourceAndBackup({ onNotice }: { onNotice: (text: string) => void }) {
       a.remove();
       URL.revokeObjectURL(url);
       onNotice(
-        `备份已下载：单词进度 ${data.counts.wordProgress} · 词块 ${data.counts.chunkProgress} · 句型 ${data.counts.patternProgress} · 日志 ${data.counts.reviewLog} 条。`,
+        `备份已下载 · 日志 ${data.counts.reviewLog} 条`,
       );
     },
     onError: (e) => onNotice(`导出失败：${e.message}`),
@@ -252,7 +250,7 @@ function SourceAndBackup({ onNotice }: { onNotice: (text: string) => void }) {
           download="english-learning-app-source.zip"
           aria-label="下载应用源码 ZIP"
           onClick={() =>
-            onNotice("源码包下载已开始（ZIP，含 README 与全部源码，不含学习数据）。")
+            onNotice("下载已开始")
           }
           className="flex min-h-12 w-full items-center justify-center gap-2 rounded-[14px] bg-[var(--accent)] px-4 py-3 text-[17px] font-semibold text-[var(--on-accent)]"
         >
@@ -260,9 +258,7 @@ function SourceAndBackup({ onNotice }: { onNotice: (text: string) => void }) {
           下载应用源码 ZIP
         </a>
         <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-          前端与服务端源码、数据库迁移、构建配置、内置词库/词块/句型数据集
-          与自然拼读静态数据，附 README。不含你的学习进度与数据库内容、
-          不含任何密钥，也不含 node_modules 与构建产物。
+          含源码与词库数据集，不含学习数据与密钥。
         </p>
         <button
           type="button"
@@ -270,11 +266,10 @@ function SourceAndBackup({ onNotice }: { onNotice: (text: string) => void }) {
           onClick={() => exportData.mutate()}
           className="mt-3 min-h-12 w-full rounded-[14px] bg-[var(--fill)] px-4 py-2.5 font-semibold disabled:opacity-50"
         >
-          {exportData.isPending ? "正在生成备份…" : "导出进度数据备份（JSON 下载）"}
+          {exportData.isPending ? "生成中…" : "导出进度备份 JSON"}
         </button>
         <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-          全部个人数据备份：设置、单词/词块/句型进度、复习日志、诊断、
-          造句、弹性计划与知识专栏状态（不含内置词库）。
+          设置、进度、日志、诊断与造句（不含词库）。
         </p>
       </div>
     </div>
@@ -293,6 +288,24 @@ export function Me({ settings }: { settings: Settings }) {
     queryKey: ["stats", today],
     queryFn: () => api.getStats({ localDate: today, tzOffsetMinutes: tzOffsetMinutes() }),
   });
+  const coursesQuery = useQuery({
+    queryKey: ["courses", today],
+    queryFn: () =>
+      api.listCourses({ localDate: today, tzOffsetMinutes: tzOffsetMinutes() }),
+  });
+  const currentCourse = coursesQuery.data?.courses.find(
+    (c) => c.id === coursesQuery.data?.currentCourseId,
+  );
+  // 全局每日新词与当前词课每日量同步，今日页/课程页完成日期同一口径。
+  const syncCourseDaily = useMutation({
+    mutationFn: (args: { courseId: string; dailyAmount: number }) =>
+      api.updateCourse(args),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["courses"] });
+      queryClient.invalidateQueries({ queryKey: ["course-detail"] });
+    },
+  });
+  const courseDailyTimer = useRef<number | null>(null);
 
   const [form, setForm] = useState<Settings>(settings);
   const [raw, setRaw] = useState<Record<NumericKey, string>>({
@@ -302,7 +315,7 @@ export function Me({ settings }: { settings: Settings }) {
     chunkDaily: String(settings.chunkDaily),
     patternDaily: String(settings.patternDaily),
   });
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useTransientNotice();
   const [confirmReset, setConfirmReset] = useState(false);
 
   // Accent saves immediately (below) and refreshes the settings prop;
@@ -313,6 +326,15 @@ export function Me({ settings }: { settings: Settings }) {
   useEffect(() => {
     setForm((f) => ({ ...f, phonicsEnabled: settings.phonicsEnabled }));
   }, [settings.phonicsEnabled]);
+  useEffect(() => {
+    setForm((f) => ({ ...f, learningIntensity: settings.learningIntensity }));
+  }, [settings.learningIntensity]);
+  useEffect(() => {
+    setForm((f) => ({ ...f, readStepEnabled: settings.readStepEnabled }));
+  }, [settings.readStepEnabled]);
+  useEffect(() => {
+    setForm((f) => ({ ...f, autoReadEnabled: settings.autoReadEnabled }));
+  }, [settings.autoReadEnabled]);
   // Numeric settings can change outside this form （弹性计划一键对齐）:
   // sync form + raw inputs when the saved values actually change.
   useEffect(() => {
@@ -339,24 +361,24 @@ export function Me({ settings }: { settings: Settings }) {
     settings.patternDaily,
   ]);
 
-  const save = useMutation({
-    mutationFn: () =>
-      api.updateSettings({
-        dailyNew: form.dailyNew,
-        dailyMinutes: form.dailyMinutes,
-        reviewCap: form.reviewCap,
-        chunkDaily: form.chunkDaily,
-        patternDaily: form.patternDaily,
-        startCefr: form.startCefr as (typeof CEFR)[number] as "A1",
-        goalProfile: form.goalProfile as "未定",
-        accent: form.accent,
-      }),
+  // Every setting saves itself: switches/segments immediately, numeric
+  // fields debounced after typing/stepping. No 保存 button anywhere.
+  const saveTimers = useRef<Record<string, number>>({});
+  const instantSave = useMutation({
+    mutationFn: (args: Parameters<typeof api.updateSettings>[0]) =>
+      api.updateSettings(args),
     onSuccess: () => {
-      setNotice("设置已保存，新词队列会按新参数排。");
+      setNotice("设置已自动保存，新词队列会按新参数排。");
       queryClient.invalidateQueries({ queryKey: ["home"] });
     },
     onError: (e) => setNotice(`保存失败：${e.message}`),
   });
+  const saveNumericSoon = (key: NumericKey, value: number) => {
+    window.clearTimeout(saveTimers.current[key]);
+    saveTimers.current[key] = window.setTimeout(() => {
+      instantSave.mutate({ [key]: value });
+    }, 650);
+  };
 
   // 主攻口音 switches take effect immediately everywhere (shared store)
   // and persist right away — no need to tap 保存设置. On failure the
@@ -409,6 +431,73 @@ export function Me({ settings }: { settings: Settings }) {
     setForm((f) => ({ ...f, phonicsEnabled: next }));
     setPhonicsEnabled(next);
     savePhonics.mutate(next);
+  };
+
+  // 五步强度与读步开关同样立即保存，负荷估算随表单实时重算。
+  const saveIntensity = useMutation({
+    mutationFn: (learningIntensity: Settings["learningIntensity"]) =>
+      api.updateSettings({ learningIntensity }),
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+      setNotice(
+        data.settings.learningIntensity === "auto"
+          ? "学习强度已设为自动按深度：D1 学+选、D2 学读选拼、D3 五步+造句。"
+          : `学习强度已固定为 ${data.settings.learningIntensity}，学习卡上仍可单题改档。`,
+      );
+    },
+    onError: (e, next) => {
+      setForm((f) => ({ ...f, learningIntensity: settings.learningIntensity }));
+      setNotice(`学习强度保存失败，已恢复原设置：${e.message}`);
+      void next;
+    },
+  });
+  const chooseIntensity = (next: Settings["learningIntensity"]) => {
+    if (next === form.learningIntensity || saveIntensity.isPending) return;
+    setForm((f) => ({ ...f, learningIntensity: next }));
+    saveIntensity.mutate(next);
+  };
+  const saveReadStep = useMutation({
+    mutationFn: (readStepEnabled: boolean) =>
+      api.updateSettings({ readStepEnabled }),
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+      setNotice(
+        data.settings.readStepEnabled
+          ? "读步已打开：D2/D3 会进入跟读评分（不支持识别时录音回放+自评）。"
+          : "读步已关闭：D2/D3 自动跳过读步且不计跳步惩罚，负荷估算已下调。",
+      );
+    },
+    onError: (e, next) => {
+      setForm((f) => ({ ...f, readStepEnabled: !next }));
+      setNotice(`读步开关保存失败，已恢复原设置：${e.message}`);
+    },
+  });
+  const chooseReadStep = (next: boolean) => {
+    if (next === form.readStepEnabled || saveReadStep.isPending) return;
+    setForm((f) => ({ ...f, readStepEnabled: next }));
+    saveReadStep.mutate(next);
+  };
+
+  const saveAutoRead = useMutation({
+    mutationFn: (autoReadEnabled: boolean) =>
+      api.updateSettings({ autoReadEnabled }),
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+      setNotice(
+        data.settings.autoReadEnabled
+          ? "学步自动朗读已打开：进入学步或展开时自动读一遍整词。"
+          : "学步自动朗读已关闭：点整词或发音按钮手动听。",
+      );
+    },
+    onError: (e, next) => {
+      setForm((f) => ({ ...f, autoReadEnabled: !next }));
+      setNotice(`自动朗读开关保存失败，已恢复原设置：${e.message}`);
+    },
+  });
+  const chooseAutoRead = (next: boolean) => {
+    if (next === form.autoReadEnabled || saveAutoRead.isPending) return;
+    setForm((f) => ({ ...f, autoReadEnabled: next }));
+    saveAutoRead.mutate(next);
   };
 
   const reset = useMutation({
@@ -476,12 +565,41 @@ export function Me({ settings }: { settings: Settings }) {
             const text = e.target.value;
             setRaw((r) => ({ ...r, [key]: text }));
             const value = Number(text);
-            if (/^\d+$/.test(text.trim())) {
+            if (/^\d+$/.test(text.trim()) && value >= range.min && value <= range.max) {
               setForm((f) => ({ ...f, [key]: value }));
+              saveNumericSoon(key, value);
             }
           }}
-          className={`w-16 shrink-0 bg-transparent text-right text-[17px] outline-none ${error ? "font-semibold text-[var(--danger)]" : "text-[var(--dim)]"}`}
+          className={`w-14 shrink-0 bg-transparent text-right text-[17px] outline-none ${error ? "font-semibold text-[var(--danger)]" : "text-[var(--dim)]"}`}
         />
+        <span className="flex shrink-0 flex-col">
+          <button
+            type="button"
+            aria-label={`${label}增加`}
+            onClick={() => {
+              const value = Math.min(range.max, form[key] + 1);
+              setForm((f) => ({ ...f, [key]: value }));
+              setRaw((r) => ({ ...r, [key]: String(value) }));
+              saveNumericSoon(key, value);
+            }}
+            className="flex min-h-7 min-w-9 items-center justify-center rounded-t-[8px] bg-[var(--fill)] text-[var(--accent)]"
+          >
+            +
+          </button>
+          <button
+            type="button"
+            aria-label={`${label}减少`}
+            onClick={() => {
+              const value = Math.max(range.min, form[key] - 1);
+              setForm((f) => ({ ...f, [key]: value }));
+              setRaw((r) => ({ ...r, [key]: String(value) }));
+              saveNumericSoon(key, value);
+            }}
+            className="flex min-h-7 min-w-9 items-center justify-center rounded-b-[8px] bg-[var(--fill)] text-[var(--accent)]"
+          >
+            −
+          </button>
+        </span>
       </div>
     );
   };
@@ -489,7 +607,7 @@ export function Me({ settings }: { settings: Settings }) {
   return (
     <div className="px-4 pb-28 sm:px-6 md:pb-12 lg:px-8">
       <h1 className="large-title pt-3">我的</h1>
-      <p className="mt-1 text-sm text-[var(--dim)]">学习概览 · 源码与备份 · 学习设置 · 弹性计划 · 统计</p>
+      
       <div className="md:grid md:grid-cols-2 md:items-start md:gap-x-6 md:gap-y-7 lg:gap-x-8">
       {notice && (
         <p role="status" className="mt-3 rounded-[14px] bg-[var(--green-soft)] p-3.5 text-sm text-[var(--green)] md:col-span-2 md:mt-5">
@@ -554,31 +672,65 @@ export function Me({ settings }: { settings: Settings }) {
       <div className="mt-8 md:mt-0">
         <SectionTitle>学习设置</SectionTitle>
         <div className="overflow-hidden rounded-[16px] bg-[var(--surface)]">
-          {numberField("每日新词", "dailyNew", "45 分钟约 12 个，宁可慢而不断", <BookOpen size={17} />, "bg-[#007aff]")}
+          {numberField("每日新词", "dailyNew", "", <BookOpen size={17} />, "bg-[#007aff]")}
+          <div className="px-4 pb-3 pl-[58px]">
+            {currentCourse ? (
+              <>
+                <p className="mb-1 text-[13px] text-[var(--dim)]">
+                  「{currentCourse.name}」完成推算
+                </p>
+                <FinishPlanner
+                  remaining={currentCourse.remaining}
+                  daily={form.dailyNew}
+                  minDaily={1}
+                  maxDaily={60}
+                  unitLabel="个"
+                  onDailyChange={(daily) => {
+                    setForm((f) => ({ ...f, dailyNew: daily }));
+                    setRaw((r) => ({ ...r, dailyNew: String(daily) }));
+                    saveNumericSoon("dailyNew", daily);
+                    if (
+                      currentCourse.kinds.chunk + currentCourse.kinds.pattern ===
+                      0
+                    ) {
+                      if (courseDailyTimer.current)
+                        window.clearTimeout(courseDailyTimer.current);
+                      const courseId = currentCourse.id;
+                      courseDailyTimer.current = window.setTimeout(() => {
+                        syncCourseDaily.mutate({
+                          courseId,
+                          dailyAmount: daily,
+                        });
+                      }, 700);
+                    }
+                  }}
+                />
+              </>
+            ) : (
+              <p className="text-[13px] text-[var(--dim)]">
+                读取中…
+              </p>
+            )}
+          </div>
           <div className="hairline-t ml-[58px]" aria-hidden="true" />
-          {numberField("每日分钟", "dailyMinutes", `扣除词块/句型后建议新词约 ${suggestedNew} 个`, <Clock size={17} />, "bg-[#ff9500]")}
+          {numberField("每日分钟", "dailyMinutes", `建议新词约 ${suggestedNew} 个`, <Clock size={17} />, "bg-[#ff9500]")}
           <div className="hairline-t ml-[58px]" aria-hidden="true" />
-          {numberField("每组复习数（复习上限）", "reviewCap", "单次复习最多取多少个到期词，保存后下一组立即生效", <History size={17} />, "bg-[#34c759]")}
+          {numberField("每组复习数", "reviewCap", "下一组生效", <History size={17} />, "bg-[#34c759]")}
           <div className="hairline-t ml-[58px]" aria-hidden="true" />
-          {numberField("每日词块", "chunkDaily", "每日目标条数，队列扣今日已练；设为 0 只练到期", <Layers size={17} />, "bg-[#af52de]")}
+          {numberField("每日词块", "chunkDaily", "0 = 只练到期", <Layers size={17} />, "bg-[#af52de]")}
           <div className="hairline-t ml-[58px]" aria-hidden="true" />
-          {numberField("每日句型", "patternDaily", "每日目标条数，队列扣今日已练（到期优先，新学搭配:语法约 2:1）；设为 0 只练到期", <Split size={17} />, "bg-[#ff2d55]")}
+          {numberField("每日句型", "patternDaily", "0 = 只练到期", <Split size={17} />, "bg-[#ff2d55]")}
         </div>
         <div className="mt-4 space-y-5 rounded-[16px] bg-[var(--surface)] p-4">
           <div className="text-[13px] leading-relaxed text-[var(--dim)]">
             <p>
-              负荷估算：新词 {form.dailyNew} 个（约 2.75 分钟/个，{load.newMinutes} 分钟）+ 词块{" "}
-              {form.chunkDaily} 条（约 1.5 分钟/条）+ 句型 {form.patternDaily} 条（约 2
-              分钟/条，词块/句型共 {load.chunkPatternMinutes} 分钟）+ 今日到期复习 {dueToday} 项（约
-              0.75 分钟/项，{load.reviewMinutes} 分钟）≈ {load.estimatedMinutes}{" "}
-              分钟/天，你设的每日分钟是 {form.dailyMinutes} 分钟。参考节奏 12/3/2
-              加少量到期复习约 45 分钟。
+              负荷约 {load.estimatedMinutes} 分钟/天 · 每日设定 {form.dailyMinutes} 分钟
             </p>
             {(load.overloaded || load.underloaded) && (
               <p className="mt-1.5 rounded-[12px] bg-[var(--amber-soft)] px-3 py-2 font-medium text-[var(--amber)]">
                 {load.overloaded
-                  ? `负荷提醒：估算 ${load.estimatedMinutes} 分钟超过每日 ${form.dailyMinutes} 分钟。若词块/句型保持现量、只降新词，建议约 ${suggestedNew} 个；参考节奏新词 12 · 词块 3 · 句型 2 加少量到期复习约 45 分钟，可在下方弹性计划一键对齐，也可以忽略。设置不会自动改，你确认后再保存。`
-                  : `负荷提醒：估算 ${load.estimatedMinutes} 分钟低于每日 ${form.dailyMinutes} 分钟；想用满时间可把每日新词提到约 ${suggestedNew} 个。`}
+                  ? `超过设定，建议新词约 ${suggestedNew} 个`
+                  : `低于设定，新词可提到约 ${suggestedNew} 个`}
               </p>
             )}
             {form.dailyNew !== suggestedNew && (
@@ -587,10 +739,11 @@ export function Me({ settings }: { settings: Settings }) {
                 onClick={() => {
                   setForm((f) => ({ ...f, dailyNew: suggestedNew }));
                   setRaw((r) => ({ ...r, dailyNew: String(suggestedNew) }));
+                  instantSave.mutate({ dailyNew: suggestedNew });
                 }}
                 className="mt-1 min-h-11 text-[15px] font-medium text-[var(--accent)]"
               >
-                把每日新词填为建议值 {suggestedNew}（改表单，保存后生效）›
+                设为建议值 {suggestedNew} ›
               </button>
             )}
           </div>
@@ -628,7 +781,7 @@ export function Me({ settings }: { settings: Settings }) {
               ))}
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
-              切换立即生效并保存：学新词、复习、词块与详情卡面高亮主攻一侧，例句与搭配朗读用主攻口音；另一口音的音标和发音按钮仍在卡面上，可点按对比。
+              卡面高亮主攻一侧，朗读用主攻口音
             </p>
           </div>
           <div className="flex items-start justify-between gap-3">
@@ -643,7 +796,7 @@ export function Me({ settings }: { settings: Settings }) {
                 自然拼读拆分
               </p>
               <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
-                按主攻口音的音标把单词拆成音节：词头分色、字母块对音素、点按逐音节拼读。复习卡展开释义后才显示，不剧透回忆。切换立即生效并保存；开关只在「我的」这里，卡面不设开关。
+                拆音节、字母块对音素；复习展开后才显示
               </p>
             </div>
             <Switch
@@ -653,14 +806,103 @@ export function Me({ settings }: { settings: Settings }) {
             />
           </div>
           <div>
-            <p className="text-[15px] font-medium">起始层（新词从这一层往上排）</p>
+            <p className="flex items-center gap-2 text-[15px] font-medium">
+              <span
+                className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[8px] bg-[#30b158] text-white"
+                aria-hidden="true"
+              >
+                <Layers size={17} />
+              </span>
+              五步学习强度
+            </p>
+            <div
+              className="mt-2 grid grid-cols-4 gap-[2px] rounded-[10px] bg-[var(--fill)] p-[2px]"
+              role="group"
+              aria-label="五步学习强度选择"
+            >
+              {(
+                [
+                  ["auto", "自动"],
+                  ["D1", "D1 识别"],
+                  ["D2", "D2 理解"],
+                  ["D3", "D3 深学"],
+                ] as const
+              ).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={form.learningIntensity === value}
+                  aria-label={`学习强度${label}`}
+                  disabled={saveIntensity.isPending}
+                  onClick={() => chooseIntensity(value)}
+                  className={`min-h-11 rounded-[8px] px-1 py-1.5 text-sm disabled:opacity-60 ${
+                    form.learningIntensity === value
+                      ? "bg-[var(--segmented-selected)] font-semibold shadow-[0_3px_8px_rgba(0,0,0,0.12),0_1px_1px_rgba(0,0,0,0.04)]"
+                      : "text-[var(--dim)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+              D1 学+选 · D2 学+读+选+拼 · D3 五步+造句
+            </p>
+          </div>
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <p className="flex items-center gap-2 text-[15px] font-medium">
+                <span
+                  className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[8px] bg-[#ff375f] text-white"
+                  aria-hidden="true"
+                >
+                  <Volume2 size={17} />
+                </span>
+                读步（跟读评分）
+              </p>
+              <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+                D2/D3 跟读评分；关闭自动跳过不惩罚
+              </p>
+            </div>
+            <Switch
+              checked={form.readStepEnabled}
+              label="读步开关"
+              onChange={chooseReadStep}
+            />
+          </div>
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <p className="flex items-center gap-2 text-[15px] font-medium">
+                <span
+                  className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[8px] bg-[#0a84ff] text-white"
+                  aria-hidden="true"
+                >
+                  <Volume2 size={17} />
+                </span>
+                学步自动朗读
+              </p>
+              <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+                进入学步自动读一遍
+              </p>
+            </div>
+            <Switch
+              checked={form.autoReadEnabled}
+              label="学步自动朗读开关"
+              onChange={chooseAutoRead}
+            />
+          </div>
+          <div>
+            <p className="text-[15px] font-medium">起始层</p>
             <div className="mt-2 grid grid-cols-6 gap-[2px] rounded-[10px] bg-[var(--fill)] p-[2px]">
               {CEFR.map((c) => (
                 <button
                   key={c}
                   type="button"
                   aria-pressed={form.startCefr === c}
-                  onClick={() => setForm((f) => ({ ...f, startCefr: c }))}
+                  onClick={() => {
+                    setForm((f) => ({ ...f, startCefr: c }));
+                    instantSave.mutate({ startCefr: c as "A1" });
+                  }}
                   className={`min-h-11 rounded-[8px] px-1 py-1.5 text-sm ${
                     form.startCefr === c
                       ? "bg-[var(--segmented-selected)] font-semibold shadow-[0_3px_8px_rgba(0,0,0,0.12),0_1px_1px_rgba(0,0,0,0.04)]"
@@ -673,14 +915,17 @@ export function Me({ settings }: { settings: Settings }) {
             </div>
           </div>
           <div>
-            <p className="text-[15px] font-medium">目标画像（影响同层内主题排序）</p>
+            <p className="text-[15px] font-medium">目标画像</p>
             <div className="mt-2 grid grid-cols-5 gap-[2px] rounded-[10px] bg-[var(--fill)] p-[2px]">
               {GOALS.map((g) => (
                 <button
                   key={g}
                   type="button"
                   aria-pressed={form.goalProfile === g}
-                  onClick={() => setForm((f) => ({ ...f, goalProfile: g }))}
+                  onClick={() => {
+                    setForm((f) => ({ ...f, goalProfile: g }));
+                    instantSave.mutate({ goalProfile: g as "未定" });
+                  }}
                   className={`min-h-11 rounded-[8px] px-1 py-1.5 text-sm ${
                     form.goalProfile === g
                       ? "bg-[var(--segmented-selected)] font-semibold shadow-[0_3px_8px_rgba(0,0,0,0.12),0_1px_1px_rgba(0,0,0,0.04)]"
@@ -691,18 +936,14 @@ export function Me({ settings }: { settings: Settings }) {
                 </button>
               ))}
             </div>
-            <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
-              备考偏教育/科学/思维，职场偏工作/经济/科技，口语偏日常/情感/旅行，学术偏科学/教育/政府。
-            </p>
           </div>
-          <button
-            type="button"
-            disabled={save.isPending || hasFieldErrors}
-            onClick={() => save.mutate()}
-            className="min-h-12 w-full rounded-[14px] bg-[var(--accent)] py-3 text-[17px] font-semibold text-[var(--on-accent)] disabled:opacity-50"
-          >
-            {save.isPending ? "保存中…" : hasFieldErrors ? "先修正标红的设置" : "保存设置"}
-          </button>
+          <p className="text-center text-sm text-[var(--dim)]" aria-live="polite">
+            {hasFieldErrors
+              ? "标红设置超出范围"
+              : instantSave.isPending
+                ? "保存中…"
+                : ""}
+          </p>
         </div>
       </div>
 
@@ -768,10 +1009,7 @@ export function Me({ settings }: { settings: Settings }) {
                   </li>
                 ))}
               </ul>
-              <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
-                只算到期正式抽查，不含首学、同组再现巩固、手动流转与测验。通过 = 抽查时评「记得/秒懂」留在熟词本；评「模糊/忘了」移回生词本按 3–5 / 1–3
-                天重排。30 天抽查通过率偏低说明「记得」评得偏乐观，可据此回调间隔。
-              </p>
+              <p className="mt-2 text-xs text-[var(--dim)]">只算到期正式抽查</p>
             </div>
           </div>
 
@@ -810,27 +1048,14 @@ export function Me({ settings }: { settings: Settings }) {
                 <span><span className="mr-1 inline-block h-2 w-2 rounded-sm bg-[#af52de]" />句型</span>
                 <span><span className="mr-1 inline-block h-2 w-2 rounded-sm bg-[#ff3b30]" />测验</span>
               </p>
-              <p className="mt-1.5 text-xs text-[var(--dim)]">
-                新词/复习/词块/句型按条目去重，同组再现巩固不重复计；测验按题数。
-              </p>
             </div>
           </div>
 
           <div className="mt-7 md:mt-0">
             <SectionTitle>未来 7 天到期预测</SectionTitle>
-            <div className="grid grid-cols-7 gap-1.5">
-              {stats.data.forecast7.map((d, i) => (
-                <div key={d.date} className="rounded-[14px] bg-[var(--surface)] p-2.5 text-center">
-                  <p className="text-lg font-bold">{d.due}</p>
-                  <p className="text-[11px] text-[var(--dim)]">
-                    {i === 0 ? "今天" : d.date.slice(5)}
-                  </p>
-                </div>
-              ))}
+            <div className="rounded-[16px] bg-[var(--surface)] p-3">
+              <ReviewCalendar days={stats.data.forecast7} />
             </div>
-            <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
-              今天一列含逾期与今天到期，与今日到期同一口径。复习量涨太快时，先减每日新词，不要欠复习账——调度原则是复习优先。
-            </p>
           </div>
 
         </>
@@ -843,7 +1068,7 @@ export function Me({ settings }: { settings: Settings }) {
           <Flame size={16} className="text-[var(--danger-fill)]" fill="currentColor" /> 危险区
         </p>
         <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-          清空全部学习进度、日志与诊断记录，词库和设置保留。此操作不可恢复。
+          清空进度、日志与诊断，不可恢复。
         </p>
         {!confirmReset ? (
           <button

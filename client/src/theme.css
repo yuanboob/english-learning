@@ -403,7 +403,20 @@ body {
   }
 }
 
+/* Wrong spell assembly: brief shake, wrong blocks auto-return. */
+@keyframes shake-x {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-6px); }
+  75% { transform: translateX(6px); }
+}
+.shake {
+  animation: shake-x 0.28s ease-in-out 2;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .shake {
+    animation: none;
+  }
   .sheet-enter,
   .sheet-exit,
   .backdrop-enter,

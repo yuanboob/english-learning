@@ -1,7 +1,8 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 BookOpen,
 Flame,
+GraduationCap,
 Home as HomeIcon,
 LayoutGrid,
 Library as LibraryIcon,
@@ -12,7 +13,14 @@ import { useEffect, useRef, useState } from "react";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { api } from "./api";
 import { ChunkDetail, ChunkSession } from "./Chunks";
-import { Content } from "./Content";
+import { CourseDetailView, CourseImportWizard, CourseShelf, CourseStudy } from "./Courses";
+import { Content, saveQuizScope } from "./Content";
+import {
+DueDayPanel,
+DueDaySession,
+ReviewCalendar,
+finishText,
+} from "./Dashboard";
 import {
 ModuleLessonView,
 ModulesHome,
@@ -23,7 +31,10 @@ import { Diagnostic } from "./Diagnostic";
 import { Library, WordDetail } from "./Library";
 import { Me } from "./Me";
 import { PatternDetail, PatternSession } from "./Patterns";
-import { QuizSession, type QuizType } from "./Quiz";
+import { PhonemeCard } from "./PhonemeCard";
+import { PhonemeChart } from "./PhonemeChart";
+import { PracticeSession, type PracticeMode } from "./Practice";
+import { QuizSession, type QuizScope, type QuizType } from "./Quiz";
 import { StudySession } from "./Study";
 import {
 Badge,
@@ -37,22 +48,34 @@ SectionTitle,
 loadEstimate,
 setPhonicsEnabled,
 setPrimaryAccent,
-TOPIC_LABELS,
 todayLocal,
 tzOffsetMinutes,
 type Home,
 } from "./shared";
 
-type Tab = "today" | "library" | "content" | "me";
+type Tab = "today" | "library" | "courses" | "content" | "me";
 type Route =
   | { name: "tab" }
   | { name: "study"; mode: "new" | "review"; nonce: number; extraLimit?: number }
   | { name: "chunkSession"; nonce: number; extra?: boolean }
   | { name: "patternSession"; nonce: number; extra?: boolean }
   | { name: "diagnostic" }
+  | { name: "phonemeChart" }
   | { name: "modules"; kind: ModuleKind }
   | { name: "moduleLesson"; id: string }
-  | { name: "quiz"; type: QuizType; nonce: number }
+  | { name: "quiz"; type: QuizType; nonce: number; scope?: QuizScope }
+  | {
+      name: "practice";
+      mode: PracticeMode;
+      nonce: number;
+      scope?: QuizScope;
+      from: "content" | "today" | "course";
+      courseId?: string;
+    }
+  | { name: "dueDay"; date: string; nonce: number }
+  | { name: "courseDetail"; id: string }
+  | { name: "courseImport" }
+  | { name: "courseStudy"; id: string; nonce: number }
   | { name: "word"; id: number }
   | { name: "chunk"; id: string }
   | { name: "pattern"; id: string };
@@ -60,6 +83,7 @@ type Route =
 const TABS: { tab: Tab; label: string; icon: typeof HomeIcon }[] = [
   { tab: "today", label: "今日", icon: HomeIcon },
   { tab: "library", label: "词库", icon: LibraryIcon },
+  { tab: "courses", label: "课程", icon: GraduationCap },
   { tab: "content", label: "内容", icon: LayoutGrid },
   { tab: "me", label: "我的", icon: User },
 ];
@@ -77,6 +101,11 @@ function Today({
   openChunkBook,
   openPatternBook,
   onOpenMe,
+  onOpenCourses,
+  onStartCourse,
+  onOpenCourse,
+  onStartDueDay,
+  onOpenPractice,
 }: {
   home: Home;
   go: (route: Route) => void;
@@ -84,7 +113,32 @@ function Today({
   openChunkBook: (status: string) => void;
   openPatternBook: (status: string) => void;
   onOpenMe: () => void;
+  onOpenCourses: () => void;
+  onStartCourse: (courseId: string) => void;
+  onOpenCourse: (courseId: string) => void;
+  onStartDueDay: (date: string) => void;
+  onOpenPractice: (mode: PracticeMode, scope?: QuizScope) => void;
 }) {
+  const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const queryClient = useQueryClient();
+  const coursesQuery = useQuery({
+    queryKey: ["courses", todayLocal()],
+    queryFn: () =>
+      api.listCourses({
+        localDate: todayLocal(),
+        tzOffsetMinutes: tzOffsetMinutes(),
+      }),
+  });
+  const switchCourse = useMutation({
+    mutationFn: (courseId: string) => api.setCurrentCourse({ courseId }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["courses"] });
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+    },
+  });
+  const currentCourse = coursesQuery.data?.courses.find(
+    (c) => c.id === coursesQuery.data?.currentCourseId,
+  );
   const dueTotal = home.dueWords + home.dueChunks + home.duePatterns;
   const newDone = home.today.newLearned;
   const newGoal = home.settings.dailyNew;
@@ -108,19 +162,194 @@ function Today({
       <div className="md:mt-5 md:grid md:grid-cols-12 md:items-start md:gap-4 lg:gap-5">
       <PlanCard home={home} />
 
+      <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5 md:col-span-12 md:mt-0" aria-label="当前课程">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="min-w-0 flex-1">
+            <p className="text-sm text-[var(--dim)]">当前课程</p>
+            <p className="truncate text-lg font-bold">
+              {currentCourse ? currentCourse.name : "我的当前队列"}
+            </p>
+            <p className="text-sm text-[var(--dim)]">
+              {currentCourse
+                ? `每日 ${currentCourse.dailyAmount} 条 · ${finishText(currentCourse.remaining, currentCourse.dailyAmount)}${currentCourse.due > 0 ? ` · 本课到期 ${currentCourse.due}` : ""} · 在学每日量合计 ${coursesQuery.data?.activeDailyTotal ?? currentCourse.dailyAmount} 条`
+                : ""}
+            </p>
+          </div>
+          <label className="text-sm font-medium">
+            切换课程
+            <select
+              aria-label="切换当前课程"
+              value={coursesQuery.data?.currentCourseId ?? "builtin-default"}
+              onChange={(e) => switchCourse.mutate(e.target.value)}
+              className="mt-1 block min-h-11 max-w-[220px] rounded-[12px] bg-[var(--fill)] px-3 py-2.5 text-[15px] outline-none"
+            >
+              {(coursesQuery.data?.courses ?? [])
+                .filter((c) => !c.archived)
+                .map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+            </select>
+          </label>
+        </div>
+        {currentCourse && (
+          <div className="mt-3">
+            <ProgressBar value={currentCourse.learned} total={currentCourse.total} />
+          </div>
+        )}
+        {/* 仪表盘数字行：口径与课程进度一致，可点跳对应列表 */}
+        <div className="mt-3 grid grid-cols-4 gap-2 hairline-t pt-3 text-center" aria-label="当前课程数字">
+          <button
+            type="button"
+            onClick={() => openBook("all")}
+            aria-label={`总数 ${currentCourse?.total ?? home.totalWords}，打开词库`}
+            className="min-h-11"
+          >
+            <span className="block text-xl font-bold tabular-nums">
+              {(currentCourse?.total ?? home.totalWords).toLocaleString()}
+            </span>
+            <span className="block text-xs text-[var(--dim)]">总数</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => openBook("knownbook")}
+            aria-label={`已掌握 ${currentCourse?.mastered ?? home.masteredWords}，打开熟词本`}
+            className="min-h-11"
+          >
+            <span className="block text-xl font-bold tabular-nums text-[var(--green)]">
+              {(currentCourse?.mastered ?? home.masteredWords).toLocaleString()}
+            </span>
+            <span className="block text-xs text-[var(--dim)]">已掌握</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => openBook("learned")}
+            aria-label={`已学 ${currentCourse?.learned ?? home.learnedWords}，打开词库已学筛选`}
+            className="min-h-11"
+          >
+            <span className="block text-xl font-bold tabular-nums">
+              {(currentCourse?.learned ?? home.learnedWords).toLocaleString()}
+            </span>
+            <span className="block text-xs text-[var(--dim)]">已学</span>
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              currentCourse ? onOpenCourse(currentCourse.id) : onOpenCourses()
+            }
+            aria-label={`进度 ${currentCourse?.percent ?? 0}%，打开课程详情`}
+            className="min-h-11"
+          >
+            <span className="block text-xl font-bold tabular-nums text-[var(--accent)]">
+              {currentCourse?.percent ?? 0}%
+            </span>
+            <span className="block text-xs text-[var(--dim)]">进度</span>
+          </button>
+        </div>
+        <div className="mt-1 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-sm">
+          <button
+            type="button"
+            onClick={() =>
+              dueTotal > 0
+                ? go({ name: "study", mode: "review", nonce: Date.now() })
+                : go({ name: "study", mode: "new", nonce: Date.now() })
+            }
+            aria-label={`今日需学 ${home.newRemainingToday + dueTotal} 项，开始今日任务`}
+            className="min-h-11 font-medium"
+          >
+            今日需学{" "}
+            <span className="font-bold tabular-nums">
+              {home.newRemainingToday + dueTotal}
+            </span>{" "}
+            <span className="text-[var(--dim)]">
+              （新词 {home.newRemainingToday} + 到期 {dueTotal}）
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenMe}
+            aria-label="今日已学明细，打开我的统计"
+            className="min-h-11 font-medium"
+          >
+            今日已学{" "}
+            <span className="font-bold tabular-nums">
+              {home.today.newLearned +
+                home.today.reviews +
+                home.today.chunks +
+                home.today.patterns}
+            </span>{" "}
+            <span className="text-[var(--dim)]">
+              （新词 {home.today.newLearned} · 复习 {home.today.reviews} · 词块{" "}
+              {home.today.chunks} · 句型 {home.today.patterns}）
+            </span>
+          </button>
+        </div>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => onStartCourse(currentCourse?.id ?? "builtin-default")}
+            className="inline-flex min-h-11 items-center gap-1.5 rounded-[12px] bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[var(--on-accent)]"
+          >
+            <Play size={15} /> 开始学习
+          </button>
+          <button
+            type="button"
+            onClick={() => currentCourse && onOpenCourse(currentCourse.id)}
+            className="min-h-11 rounded-[12px] bg-[var(--fill)] px-4 py-2.5 text-sm font-semibold"
+          >
+            课程详情
+          </button>
+          <button
+            type="button"
+            onClick={onOpenCourses}
+            className="min-h-11 rounded-[12px] bg-[var(--accent-soft)] px-4 py-2.5 text-sm font-semibold text-[var(--accent)]"
+          >
+            全部课程
+          </button>
+        </div>
+        <div className="mt-3 flex flex-wrap items-center gap-2 hairline-t pt-3" aria-label="专项练习">
+          <span className="text-sm font-medium text-[var(--dim)]">专项练习</span>
+          {(
+            [
+              { mode: "listen", label: "随身听" },
+              { mode: "dictation", label: "听写" },
+              { mode: "match", label: "对对碰" },
+            ] as { mode: PracticeMode; label: string }[]
+          ).map(({ mode, label }) => (
+            <button
+              key={mode}
+              type="button"
+              aria-label={`按当前课程范围${label}`}
+              onClick={() =>
+                onOpenPractice(
+                  mode,
+                  currentCourse
+                    ? { kind: "course", courseId: currentCourse.id }
+                    : undefined,
+                )
+              }
+              className="min-h-11 rounded-full bg-[var(--fill)] px-4 py-2 text-sm font-semibold"
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </section>
+
       {(load.overloaded || load.underloaded) && (
         <section className="mt-4 rounded-[20px] bg-[var(--amber-soft)] p-4 md:col-span-12 md:mt-0" role="status">
           <p className="text-sm leading-relaxed text-[var(--amber)]">
             {load.overloaded
-              ? `负荷提醒：新词约 ${load.newMinutes} 分钟 + 词块/句型约 ${load.chunkPatternMinutes} 分钟 + 今日到期复习 ${dueTotal} 项约 ${load.reviewMinutes} 分钟，合计约 ${load.estimatedMinutes} 分钟，超过你设的每日 ${home.settings.dailyMinutes} 分钟。若词块/句型保持现量、只降新词，建议约 ${load.suggestedNew} 个；参考节奏新词 12 · 词块 3 · 句型 2 加少量到期复习约 45 分钟，可用上方小卡一键对齐，也可以忽略。设置不会自动改。`
-              : `负荷提醒：新词约 ${load.newMinutes} 分钟 + 词块/句型约 ${load.chunkPatternMinutes} 分钟 + 今日到期复习约 ${load.reviewMinutes} 分钟，合计约 ${load.estimatedMinutes} 分钟，低于你设的每日 ${home.settings.dailyMinutes} 分钟；想用满时间可把每日新词提到约 ${load.suggestedNew} 个。`}
+              ? `今日约 ${load.estimatedMinutes} 分钟，超过每日 ${home.settings.dailyMinutes} 分钟 · 建议新词约 ${load.suggestedNew} 个`
+              : `今日约 ${load.estimatedMinutes} 分钟，低于每日 ${home.settings.dailyMinutes} 分钟 · 新词可提到约 ${load.suggestedNew} 个`}
           </p>
           <button
             type="button"
             onClick={onOpenMe}
             className="mt-2 min-h-11 text-sm font-semibold text-[var(--amber)] underline underline-offset-4"
           >
-            去「我的」调整学习设置 ›
+            调整设置 ›
           </button>
         </section>
       )}
@@ -153,13 +382,11 @@ function Today({
           </button>
         </div>
         {dueTotal === 0 && (
-          <p className="mt-3 text-sm text-[var(--dim)]">
-            今天没有到期项。学新词、练词块或句型，到期后这里会提醒你。
-          </p>
+          <p className="mt-3 text-sm text-[var(--dim)]">今天没有到期项</p>
         )}
         {home.dueWords > home.settings.reviewCap && (
           <p className="mt-3 text-sm text-[var(--dim)]">
-            每组复习取 {home.settings.reviewCap} 个（每组复习数，在「我的」可改，改后下一组生效），清完一组再来一组。
+            每组 {home.settings.reviewCap} 个
           </p>
         )}
         <div className="mt-4 grid grid-cols-5 gap-2 hairline-t pt-3 text-center">
@@ -190,6 +417,34 @@ function Today({
             <p className="text-xs text-[var(--dim)]">测验答对</p>
           </div>
         </div>
+        <div className="mt-4 hairline-t pt-3">
+          <p className="mb-2 text-sm font-semibold">
+            复习日历
+            <span className="ml-1.5 text-xs font-normal text-[var(--dim)]">
+              未来 30 天
+            </span>
+          </p>
+          <ReviewCalendar
+            days={home.forecast30}
+            selectedDate={selectedDay}
+            onSelect={setSelectedDay}
+          />
+          {selectedDay && (
+            <div className="mt-2">
+              <DueDayPanel
+                date={selectedDay}
+                onOpenItem={(kind, itemId) =>
+                  kind === "word"
+                    ? go({ name: "word", id: Number(itemId) })
+                    : kind === "chunk"
+                      ? go({ name: "chunk", id: itemId })
+                      : go({ name: "pattern", id: itemId })
+                }
+                onStart={onStartDueDay}
+              />
+            </div>
+          )}
+        </div>
       </section>
 
       <section className="mt-3 grid grid-cols-2 gap-2.5 md:col-span-5 md:mt-0 md:grid-cols-1 lg:grid-cols-2" aria-label="生词本与熟词本">
@@ -208,7 +463,7 @@ function Today({
               {home.newBookWords}
               <span className="ml-1 text-sm font-medium text-[var(--dim)]">词</span>
             </p>
-            <p className="mt-1.5 text-xs text-[var(--dim)]">忘了 1–3 天 · 模糊 3–5 天后抽查（生标记粉/黄）</p>
+            <p className="mt-1.5 text-xs text-[var(--dim)]">忘了 1–3 天 · 模糊 3–5 天</p>
           </button>
           <button
             type="button"
@@ -242,7 +497,7 @@ function Today({
               {home.knownBookWords}
               <span className="ml-1 text-sm font-medium text-[var(--dim)]">词</span>
             </p>
-            <p className="mt-1.5 text-xs text-[var(--dim)]">记得 30 天 · 秒懂 60 天后抽查（熟标记蓝/绿）</p>
+            <p className="mt-1.5 text-xs text-[var(--dim)]">记得 30 天 · 秒懂 60 天</p>
           </button>
           <button
             type="button"
@@ -277,8 +532,8 @@ function Today({
           <div className="flex items-center justify-between text-sm">
             <span className="text-[var(--dim)]">
               {home.newRemainingToday > 0
-                ? `今日已学 ${newDone} 个，目标 ${newGoal} 个，还剩 ${home.newRemainingToday} 个`
-                : `今日目标 ${newGoal} 个已达成（实际已学 ${newDone} 个）`}
+                ? `已学 ${newDone}/${newGoal} · 还剩 ${home.newRemainingToday}`
+                : `已达成 ${newGoal} · 已学 ${newDone}`}
             </span>
             <span className="text-[var(--dim)]">约 {home.settings.dailyMinutes} 分钟/天</span>
           </div>
@@ -310,7 +565,7 @@ function Today({
             </ul>
           ) : (
             <p className="mt-3 text-sm text-[var(--dim)]">
-              这一层往上已经没有未学词了，去「我的」里调整起始层。
+              这一层没有未学词了
             </p>
           )}
           <button
@@ -330,19 +585,16 @@ function Today({
               ? `学今日新词（${home.newRemainingToday} 个）`
               : "加学一组新词"}
           </button>
-          <p className="mt-2 text-center text-xs text-[var(--dim)]">
-            队列按词族带词力、搭配数与词块中心度算出的价值分排，主题：{home.settings.goalProfile}
-          </p>
         </div>
       </section>
 
 
-      <section className="mt-7 rounded-[20px] bg-[var(--surface)] p-4 md:col-span-12 md:mt-0 lg:col-span-7">
+      <section className="mt-7 rounded-[20px] bg-[var(--surface)] p-4 md:col-span-12 md:mt-0">
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0">
             <p className="font-semibold">词块练习</p>
             <p className="mt-0.5 text-sm text-[var(--dim)]">
-              已启动 {home.chunksStarted} / {home.totalChunks} · {home.settings.chunkDaily === 0 ? "每日词块设为 0（只练到期）" : `今日已练 ${home.today.chunks}/${home.settings.chunkDaily} 条${home.chunkDailyRemaining > 0 ? `，还剩 ${home.chunkDailyRemaining} 条` : "，今日目标已达成"}`}
+              {home.chunksStarted} / {home.totalChunks} · {home.settings.chunkDaily === 0 ? "只练到期" : `今日 ${home.today.chunks}/${home.settings.chunkDaily}`}
               {home.dueChunks > 0 && ` · ${home.dueChunks} 条到期`}
             </p>
           </div>
@@ -375,8 +627,8 @@ function Today({
           <div className="min-w-0">
             <p className="font-semibold">句型练习</p>
             <p className="mt-0.5 text-sm text-[var(--dim)]">
-              已启动 {home.patternsStarted} / {home.totalPatterns}（搭配 {home.collocationPatternsStarted}/{home.totalCollocationPatterns} · 语法 {home.grammarPatternsStarted}/{home.totalGrammarPatterns}）· {home.settings.patternDaily === 0 ? "每日句型设为 0（只练到期）" : `今日已练 ${home.today.patterns}/${home.settings.patternDaily} 条${home.patternDailyRemaining > 0 ? `，还剩 ${home.patternDailyRemaining} 条` : "，今日目标已达成"}`}
-              {home.duePatterns > 0 && ` · ${home.duePatterns} 条到期`} · 新学搭配:语法约 2:1
+              {home.patternsStarted} / {home.totalPatterns} · {home.settings.patternDaily === 0 ? "只练到期" : `今日 ${home.today.patterns}/${home.settings.patternDaily}`}
+              {home.duePatterns > 0 && ` · ${home.duePatterns} 条到期`}
             </p>
           </div>
           <button
@@ -406,17 +658,6 @@ function Today({
         </div>
       </section>
 
-      <div className="md:col-span-12 lg:col-span-5 lg:self-center">
-      <p className="mt-6 text-center text-xs leading-relaxed text-[var(--dim)] md:mt-0">
-        词库 {home.totalWords.toLocaleString()} 词 · 词块 {home.totalChunks.toLocaleString()} · 句型 {home.totalPatterns}（搭配 {home.totalCollocationPatterns} + 语法 {home.totalGrammarPatterns}）· 已学 {home.learnedWords.toLocaleString()} ·
-        生词本 {home.newBookWords.toLocaleString()} 词 + {home.newBookChunks} 词块 + {home.newBookPatterns} 句型 · 熟词本 {home.knownBookWords.toLocaleString()} 词（已确认 {home.masteredWords.toLocaleString()}）+ {home.knownBookChunks} 词块 + {home.knownBookPatterns} 句型
-        {home.diagnostic &&
-          ` · 上次诊断估识 ${home.diagnostic.estimatedKnown.toLocaleString()} 词（${home.diagnostic.takenLocalDate}）`}
-      </p>
-      <p className="mt-1 text-center text-xs text-[var(--dim)]">
-        主题分布示例：{Object.values(TOPIC_LABELS).slice(0, 5).join(" · ")} 等 19 类，在词库里筛选
-      </p>
-      </div>
       </div>
     </div>
   );
@@ -529,6 +770,38 @@ export function App() {
     return () => window.removeEventListener("open-module-lesson", handler);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  // 音素详情卡：全局弹层覆盖在会话/详情之上，底层不卸载，
+  // 关闭即回原学习步或原卡，不丢状态。触发点统一 dispatch
+  // open-phoneme（学步/详情字母块、拼读专栏、音标表格子）。
+  const [phonemeCard, setPhonemeCard] = useState<{
+    symbol: string;
+    also: string[];
+    accent?: "en-GB" | "en-US";
+  } | null>(null);
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{
+          symbol?: unknown;
+          also?: unknown;
+          accent?: unknown;
+        }>
+      ).detail;
+      if (detail && typeof detail.symbol === "string") {
+        setPhonemeCard({
+          symbol: detail.symbol,
+          also: Array.isArray(detail.also)
+            ? detail.also.filter((s): s is string => typeof s === "string")
+            : [],
+          ...(detail.accent === "en-GB" || detail.accent === "en-US"
+            ? { accent: detail.accent }
+            : {}),
+        });
+      }
+    };
+    window.addEventListener("open-phoneme", handler);
+    return () => window.removeEventListener("open-phoneme", handler);
+  }, []);
   const backFromDetail = () => {
     setDetailStack((stack) => stack.slice(0, -1));
   };
@@ -628,6 +901,9 @@ export function App() {
         onStartLearning={() =>
           setRoute({ name: "study", mode: "new", nonce: Date.now() })
         }
+        onStartCourse={(id) =>
+          setRoute({ name: "courseStudy", id, nonce: Date.now() })
+        }
       />
     );
   } else if (route.name === "quiz") {
@@ -636,11 +912,57 @@ export function App() {
         key={`${route.type}-${route.nonce}`}
         type={route.type}
         nonce={route.nonce}
+        scope={route.scope}
         onExit={() => goTab("content")}
-        onAgain={() => setRoute({ name: "quiz", type: route.type, nonce: Date.now() })}
+        onAgain={() =>
+          setRoute({
+            name: "quiz",
+            type: route.type,
+            nonce: Date.now(),
+            scope: route.scope,
+          })
+        }
         onOpenModule={(id) => openModule(id)}
       />
     );
+  } else if (route.name === "practice") {
+    const practiceRoute = route;
+    sessionContent = (
+      <PracticeSession
+        key={`${practiceRoute.mode}-${practiceRoute.nonce}`}
+        mode={practiceRoute.mode}
+        scope={practiceRoute.scope}
+        paused={detail !== null}
+        onExit={() => {
+          if (practiceRoute.from === "course" && practiceRoute.courseId) {
+            setRoute({ name: "courseDetail", id: practiceRoute.courseId });
+          } else if (practiceRoute.from === "today") {
+            goTab("today");
+          } else {
+            goTab("content");
+          }
+        }}
+        onOpenWord={(id) => openWord(id)}
+      />
+    );
+  } else if (route.name === "dueDay") {
+    const dueDate = route.date;
+    sessionContent = (
+      <DueDaySession
+        key={`${dueDate}-${route.nonce}`}
+        date={dueDate}
+        paused={detail !== null}
+        onExit={exitSession}
+        onAgain={() =>
+          setRoute({ name: "dueDay", date: dueDate, nonce: Date.now() })
+        }
+        onOpenWord={(id) => openWord(id)}
+        onOpenChunk={(id) => openChunk(id)}
+        onOpenPattern={(id) => openPattern(id)}
+      />
+    );
+  } else if (route.name === "phonemeChart") {
+    sessionContent = <PhonemeChart onBack={() => goTab("content")} />;
   } else if (route.name === "modules") {
     sessionContent = (
       <ModulesHome
@@ -648,6 +970,60 @@ export function App() {
         initialKind={route.kind}
         onBack={() => goTab("content")}
         onOpenLesson={(id) => openModule(id)}
+      />
+    );
+  } else if (route.name === "courseDetail") {
+    const courseId = route.id;
+    sessionContent = (
+      <div className="pt-safe">
+        <CourseDetailView
+          key={courseId}
+          courseId={courseId}
+          onBack={() => goTab("courses")}
+          onStart={(id) => setRoute({ name: "courseStudy", id, nonce: Date.now() })}
+          onOpenWord={(id) => openWord(id)}
+          onOpenChunk={(id) => openChunk(id)}
+          onOpenPattern={(id) => openPattern(id)}
+          onQuizScope={(scope) => {
+            saveQuizScope(scope);
+            goTab("content");
+          }}
+          onOpenPractice={(mode, scope) =>
+            setRoute({
+              name: "practice",
+              mode,
+              nonce: Date.now(),
+              scope,
+              from: "course",
+              courseId,
+            })
+          }
+        />
+      </div>
+    );
+  } else if (route.name === "courseImport") {
+    sessionContent = (
+      <div className="pt-safe">
+        <CourseImportWizard
+          onBack={() => goTab("courses")}
+          onDone={(id) => setRoute({ name: "courseDetail", id })}
+          onStart={(id) => setRoute({ name: "courseStudy", id, nonce: Date.now() })}
+        />
+      </div>
+    );
+  } else if (route.name === "courseStudy") {
+    const courseId = route.id;
+    sessionContent = (
+      <CourseStudy
+        key={`${courseId}-${route.nonce}`}
+        courseId={courseId}
+        nonce={route.nonce}
+        paused={detail !== null}
+        onExit={() => setRoute({ name: "courseDetail", id: courseId })}
+        onAgain={() => setRoute({ name: "courseStudy", id: courseId, nonce: Date.now() })}
+        onOpenWord={(id) => openWord(id)}
+        onOpenChunk={(id) => openChunk(id)}
+        onOpenPattern={(id) => openPattern(id)}
       />
     );
   } else if (route.name === "moduleLesson") {
@@ -733,6 +1109,21 @@ export function App() {
         openChunkBook={(status) => openLibrary("chunk", status)}
         openPatternBook={(status) => openLibrary("pattern", status)}
         onOpenMe={() => goTab("me")}
+        onOpenCourses={() => goTab("courses")}
+        onStartCourse={(id) => setRoute({ name: "courseStudy", id, nonce: Date.now() })}
+        onOpenCourse={(id) => setRoute({ name: "courseDetail", id })}
+        onStartDueDay={(date) =>
+          setRoute({ name: "dueDay", date, nonce: Date.now() })
+        }
+        onOpenPractice={(mode, scope) =>
+          setRoute({
+            name: "practice",
+            mode,
+            nonce: Date.now(),
+            scope,
+            from: "today",
+          })
+        }
       />
     );
   } else if (tab === "library") {
@@ -756,12 +1147,32 @@ export function App() {
         />
       </div>
     );
+  } else if (tab === "courses") {
+    tabContent = (
+      <CourseShelf
+        onOpenCourse={(id) => setRoute({ name: "courseDetail", id })}
+        onStartCourse={(id) => setRoute({ name: "courseStudy", id, nonce: Date.now() })}
+        onImport={() => setRoute({ name: "courseImport" })}
+      />
+    );
   } else if (tab === "content") {
     tabContent = (
       <Content
         home={home.data}
         onOpenModules={(kind) => setRoute({ name: "modules", kind })}
-        onOpenQuiz={(type) => setRoute({ name: "quiz", type, nonce: Date.now() })}
+        onOpenQuiz={(type, scope) =>
+          setRoute({ name: "quiz", type, nonce: Date.now(), scope })
+        }
+        onOpenPractice={(mode, scope) =>
+          setRoute({
+            name: "practice",
+            mode,
+            nonce: Date.now(),
+            scope,
+            from: "content",
+          })
+        }
+        onOpenPhonemeChart={() => setRoute({ name: "phonemeChart" })}
         onOpenDiagnostic={() => setRoute({ name: "diagnostic" })}
       />
     );
@@ -855,7 +1266,7 @@ export function App() {
           aria-label="主导航"
           className="material hairline-t fixed inset-x-0 bottom-0 z-10 pb-safe md:hidden"
         >
-          <div className="mx-auto grid grid-cols-4 sm:max-w-[640px]">
+          <div className="mx-auto grid grid-cols-5 sm:max-w-[640px]">
             {TABS.map(({ tab: t, label, icon: Icon }) => (
               <button
                 key={t}
@@ -876,6 +1287,23 @@ export function App() {
             ))}
           </div>
         </nav>
+      )}
+      {phonemeCard && (
+        <PhonemeCard
+          key={`${phonemeCard.symbol}-${phonemeCard.also.join(",")}-${phonemeCard.accent ?? ""}`}
+          symbol={phonemeCard.symbol}
+          also={phonemeCard.also}
+          initialAccent={phonemeCard.accent}
+          onClose={() => setPhonemeCard(null)}
+          onOpenWord={(id) => {
+            setPhonemeCard(null);
+            openWord(id);
+          }}
+          onOpenLesson={(id) => {
+            setPhonemeCard(null);
+            openModule(id);
+          }}
+        />
       )}
     </div>
   );

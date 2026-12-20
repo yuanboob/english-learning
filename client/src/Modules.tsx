@@ -24,6 +24,11 @@ type StoryBlock,
 type StoryWord,
 } from "./story-data";
 import {
+LESSON_PHONEMES,
+canonicalPhoneme,
+openPhonemeCard,
+} from "./phonemes-data";
+import {
 NavHeader,
 ProgressBar,
 SectionTitle,
@@ -278,12 +283,12 @@ export function WeekReviewPanel({
       <p className="flex items-center gap-2 font-semibold">
         <span className={`h-3 w-3 rounded-full ${LIGHT_STYLE[light].dot}`} aria-hidden="true" />
         周复盘 · {LIGHT_STYLE[light].label}
-        <span className="text-sm font-medium text-[var(--dim)]">只建议，不自动改</span>
+        
       </p>
       <div className="mt-3 grid grid-cols-3 gap-2 text-center">
         <div>
           <p className="text-xl font-bold">{accuracy === null ? "—" : `${accuracy}%`}</p>
-          <p className="text-xs text-[var(--dim)]">近 7 天正式抽查通过率（{answered} 次，模糊不算通过）</p>
+          <p className="text-xs text-[var(--dim)]">近 7 天抽查通过率（{answered} 次）</p>
         </div>
         <div>
           <p className="text-xl font-bold">{plan.dueTotal}</p>
@@ -299,7 +304,7 @@ export function WeekReviewPanel({
       <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">{suggestion}</p>
       {dueOver && (
         <p className="mt-1.5 text-sm leading-relaxed text-[var(--amber)]" role="status">
-          到期卡 {plan.dueTotal} 张超过阈值 {PLAN.dueHalveThreshold}，建议新词减半先清复习。
+          到期 {plan.dueTotal} 张，建议新词减半先清复习。
         </p>
       )}
       {adoptTarget !== null && adoptTarget !== settings.dailyNew && (
@@ -333,7 +338,7 @@ export function PlanSection({ settings }: { settings: Settings }) {
   const start = useMutation({
     mutationFn: () => api.startCourse({ localDate: todayLocal() }),
     onSuccess: () => {
-      setNotice("已记录计划起始日。只是节奏参考，不锁课时、不催补课。");
+      setNotice("已记录起始日");
       queryClient.invalidateQueries({ queryKey: ["course"] });
     },
     onError: (e) => setNotice(`记录失败：${e.message}`),
@@ -341,7 +346,7 @@ export function PlanSection({ settings }: { settings: Settings }) {
   const reset = useMutation({
     mutationFn: () => api.resetPlanStart({}),
     onSuccess: () => {
-      setNotice("起始日已重置，学习进度保留。");
+      setNotice("起始日已重置");
       queryClient.invalidateQueries({ queryKey: ["course"] });
     },
     onError: (e) => setNotice(`重置失败：${e.message}`),
@@ -352,12 +357,11 @@ export function PlanSection({ settings }: { settings: Settings }) {
         <p className="font-semibold">
           弹性计划
           <span className="ml-2 text-sm font-medium text-[var(--dim)]">
-            参考 180 天 · 建议新词 {PLAN.daily.newWords} · 词块 {PLAN.daily.chunks} · 句型{" "}
-            {PLAN.daily.patterns} · {PLAN.daily.minutes} 分钟
+            参考 180 天 · {PLAN.daily.minutes} 分钟/天
           </span>
         </p>
         {plan.isPending ? (
-          <p className="mt-2 text-sm text-[var(--dim)]">正在读取进度…</p>
+          <p className="mt-2 text-sm text-[var(--dim)]">读取中…</p>
         ) : plan.error || !data ? (
           <p className="mt-2 text-sm text-[var(--danger)]">
             进度读取失败：{plan.error?.message ?? "未知错误"}
@@ -367,8 +371,8 @@ export function PlanSection({ settings }: { settings: Settings }) {
             <PlanTargets data={data} />
             <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
               {data.startedLocalDate
-                ? `${data.startedLocalDate} 记录起始日，已进行 ${data.currentDay} 天（参考 180 天）。跳过、补学、改量都不惩罚，进度只看已学与生熟计数。`
-                : "还没记录起始日。可以现在记录作节奏参考，也可以一直不用——今日队列不受影响。"}
+                ? `${data.startedLocalDate} 起 · 第 ${data.currentDay} 天 / 180`
+                : "未记录起始日（可选）"}
             </p>
             <div className="mt-3 flex flex-wrap gap-2.5">
               {!data.startedLocalDate ? (
@@ -379,7 +383,7 @@ export function PlanSection({ settings }: { settings: Settings }) {
                   aria-label="记录弹性计划起始日"
                   className="inline-flex min-h-11 items-center gap-1.5 rounded-[12px] bg-[var(--accent-soft)] px-4 py-2 text-sm font-semibold text-[var(--accent)] disabled:opacity-50"
                 >
-                  <Play size={15} /> {start.isPending ? "记录中…" : "记录起始日（可选）"}
+                  <Play size={15} /> {start.isPending ? "记录中…" : "记录起始日"}
                 </button>
               ) : (
                 <button
@@ -555,6 +559,12 @@ function PointTable({
                         : -1;
                 const isPrimary =
                   accentSide === (accent === "en-GB" ? 0 : 1);
+                // 形如 /θ/ 的音素格点开音素详情卡（与音标表同一张卡）。
+                const cellPhoneme = /^\/([^/]{1,3})\/$/.exec(cell.trim())
+                  ? canonicalPhoneme(
+                      (/^\/([^/]{1,3})\/$/.exec(cell.trim()) as RegExpExecArray)[1] as string,
+                    )
+                  : null;
                 return (
                   <td
                     key={ci}
@@ -592,6 +602,15 @@ function PointTable({
                         className="ipa min-h-8 py-1 text-left"
                       >
                         {cell}
+                      </button>
+                    ) : cellPhoneme ? (
+                      <button
+                        type="button"
+                        onClick={() => openPhonemeCard(cellPhoneme)}
+                        aria-label={`音素 ${cell}，打开详情卡`}
+                        className="ipa min-h-11 py-1 font-semibold text-[var(--accent)]"
+                      >
+                        {cell} ›
                       </button>
                     ) : (
                       cell
@@ -893,9 +912,7 @@ function StoryView({
       <p className="mt-4 text-[15px] leading-relaxed text-[var(--dim)]">
         {STORY_INTRO}
       </p>
-      <p className="mt-2 text-[13px] leading-relaxed text-[var(--dim)]">
-        音标以主攻口音在前、另一口音小字对照（「我的」可切换主攻，例词朗读跟随主攻）；规则给候选，词库 IPA 定音。
-      </p>
+
       <div
         className="mt-4 flex flex-wrap gap-1.5"
         role="group"
@@ -1030,7 +1047,7 @@ function StoryView({
       >
         <h2 className="font-semibold">阅读顺序建议</h2>
         <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-          故事按序章到终章一口气读完记住主线；回看查干货时，可按下面由易到难的顺序跳章节，再顺「对应条目」校准发音。只是阅读建议，不排课、不打卡。
+          由易到难的回看顺序
         </p>
         {STORY_READING_ORDER.map((stage) => (
           <div key={stage.stage} className="mt-3.5">
@@ -1230,6 +1247,29 @@ export function ModuleLessonView({
             </div>
           </section>
         )}
+
+        {lesson.kind === "phonics" &&
+          (LESSON_PHONEMES[lesson.index]?.length ?? 0) > 0 && (
+            <section className="mt-6" aria-label="相关音素">
+              <SectionTitle>相关音素</SectionTitle>
+              <div className="flex flex-wrap gap-1.5 rounded-[20px] bg-[var(--surface)] p-3.5">
+                {(LESSON_PHONEMES[lesson.index] ?? []).map((symbol) => (
+                  <button
+                    key={symbol}
+                    type="button"
+                    onClick={() => openPhonemeCard(symbol)}
+                    aria-label={`音素 /${symbol}/，打开详情卡`}
+                    className="ipa min-h-11 rounded-full bg-[var(--accent-soft)] px-3.5 py-2 font-semibold text-[var(--accent)]"
+                  >
+                    /{symbol}/
+                  </button>
+                ))}
+                <p className="w-full text-xs text-[var(--dim)]">
+                  点音素看要领、口型与举一反三；完整网格在内容页「互动音标表」。
+                </p>
+              </div>
+            </section>
+          )}
 
         {lesson.relatedPatterns && lesson.relatedPatterns.length > 0 && (
           <section className="mt-6" aria-label="相关句型">

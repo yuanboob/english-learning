@@ -3,6 +3,7 @@ import { Check, Play, Timer, Volume2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { KNOWLEDGE_QUESTIONS } from "./modules-data";
+import { storageGet, storageSet, useSessionSnapshot, useTransientNotice } from "./session";
 import {
 ErrorState,
 Loading,
@@ -15,6 +16,8 @@ type QuizQuestion,
 
 export type QuizType =
   | "meaning"
+  | "zh2en"
+  | "readfill"
   | "spelling"
   | "cloze"
   | "chunk"
@@ -29,6 +32,8 @@ export const QUIZ_META: Record<
   { title: string; hint: string; group: "基础测验" | "输入输出" | "冲刺总测" }
 > = {
   meaning: { title: "释义选择", hint: "看英文选中文意思", group: "基础测验" },
+  zh2en: { title: "中文选词", hint: "看中文释义选英文单词", group: "基础测验" },
+  readfill: { title: "读词填空", hint: "看中文、听发音，键盘补全单词", group: "基础测验" },
   spelling: { title: "拼写", hint: "看释义和音标拼出单词", group: "基础测验" },
   cloze: { title: "例句填空", hint: "在真实例句里选词", group: "基础测验" },
   chunk: { title: "词块句型", hint: "句型补全 · 情景回应 · 选词块", group: "基础测验" },
@@ -43,6 +48,20 @@ export const QUIZ_META: Record<
   },
 };
 
+/** 测验范围：全部词库 / 生词本 / 熟词本 / 某课程（可到单元）。 */
+export interface QuizScope {
+  kind: "all" | "newbook" | "knownbook" | "course";
+  courseId?: string;
+  unitId?: string;
+}
+
+export function quizScopeKey(scope?: QuizScope): string {
+  if (!scope || scope.kind === "all") return "all";
+  if (scope.kind === "course")
+    return `course-${scope.courseId ?? ""}-${scope.unitId ?? ""}`;
+  return scope.kind;
+}
+
 type Question = QuizQuestion & { moduleId?: string };
 
 function shuffle<T>(items: T[]): T[] {
@@ -54,11 +73,13 @@ function shuffle<T>(items: T[]): T[] {
   return arr;
 }
 
-async function fetchMixed(): Promise<{ scopeNote: string; questions: Question[] }> {
+async function fetchMixed(
+  scope?: QuizScope,
+): Promise<{ scopeNote: string; questions: Question[] }> {
   const [meaning, chunk, cloze] = await Promise.all([
-    api.getQuiz({ type: "meaning", count: 4 }),
-    api.getQuiz({ type: "chunk", count: 4 }),
-    api.getQuiz({ type: "cloze", count: 3 }),
+    api.getQuiz({ type: "meaning", count: 4, scope }),
+    api.getQuiz({ type: "chunk", count: 4, scope }),
+    api.getQuiz({ type: "cloze", count: 3, scope }),
   ]);
   const knowledge: Question[] = [
     ...shuffle(KNOWLEDGE_QUESTIONS.filter((q) => q.section === "拼读")).slice(0, 2),
@@ -83,8 +104,7 @@ async function fetchMixed(): Promise<{ scopeNote: string; questions: Question[] 
     };
   });
   return {
-    scopeNote:
-      "混合卷：词汇 7 题（释义+填空）· 词块句型 4 题 · 拼读 2 题 · 句法 2 题。词汇/词块/句型答错自动进生词本；拼读/句法知识题计入今日测验与统计测验正确率，错题链回知识专栏对应条目查阅（不进生词本）。",
+    scopeNote: "词汇 7 · 词块句型 4 · 拼读 2 · 句法 2",
     questions: shuffle([
       ...meaning.questions,
       ...chunk.questions,
@@ -97,12 +117,14 @@ async function fetchMixed(): Promise<{ scopeNote: string; questions: Question[] 
 export function QuizSession({
   type,
   nonce,
+  scope,
   onExit,
   onAgain,
   onOpenModule,
 }: {
   type: QuizType;
   nonce: number;
+  scope?: QuizScope;
   onExit: () => void;
   onAgain: () => void;
   onOpenModule?: (moduleId: string) => void;
@@ -110,11 +132,17 @@ export function QuizSession({
   const queryClient = useQueryClient();
   const today = todayLocal();
   const data = useQuery({
-    queryKey: ["quiz", type, nonce],
+    queryKey: ["quiz", type, nonce, quizScopeKey(scope)],
     queryFn: () =>
-      type === "mixed" ? fetchMixed() : api.getQuiz({ type, count: 10 }),
+      type === "mixed"
+        ? fetchMixed(scope)
+        : api.getQuiz({ type, count: 10, scope }),
     staleTime: Infinity,
   });
+  // 读词填空难度：首字母提示 / 无提示，记住上次选择。
+  const [hintMode, setHintMode] = useState<"first" | "none">(() =>
+    storageGet("readfill-hint") === "none" ? "none" : "first",
+  );
   const [started, setStarted] = useState(type !== "mixed");
   const [limitSec, setLimitSec] = useState(0);
   const [remainSec, setRemainSec] = useState<number | null>(null);
@@ -125,19 +153,75 @@ export function QuizSession({
   const [checked, setChecked] = useState<boolean | null>(null);
   const [score, setScore] = useState(0);
   const [answered, setAnswered] = useState(0);
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useTransientNotice();
   const [reflow, setReflow] = useState("");
   const [sections, setSections] = useState<
     Record<string, { correct: number; total: number }>
   >({});
   const [wrongModules, setWrongModules] = useState<string[]>([]);
+  const [restoredQuestions, setRestoredQuestions] = useState<Question[] | null>(null);
+  const [restoredScopeNote, setRestoredScopeNote] = useState("");
   const finishedRef = useRef(false);
+  const advanceTimer = useRef<number | null>(null);
+  const nextRef = useRef(() => undefined as void);
+  const spellingRef = useRef<HTMLInputElement | null>(null);
+  useEffect(
+    () => () => {
+      if (advanceTimer.current) window.clearTimeout(advanceTimer.current);
+    },
+    [],
+  );
 
   const questions = useMemo<Question[]>(
-    () => (data.data?.questions ?? []) as Question[],
-    [data.data],
+    () => restoredQuestions ?? ((data.data?.questions ?? []) as Question[]),
+    [data.data, restoredQuestions],
+  );
+  const session = useSessionSnapshot(
+    `quiz-${type}-${quizScopeKey(scope)}`,
+    started && questions.length > 0 && index < questions.length
+      ? {
+          localDate: today,
+          questions,
+          scopeNote: restoredScopeNote || data.data?.scopeNote || "",
+          started,
+          limitSec,
+          index,
+          picked,
+          typed,
+          revealed,
+          checked,
+          score,
+          answered,
+          sections,
+          wrongModules,
+        }
+      : null,
+    (snap) => {
+      setRestoredQuestions(snap.questions);
+      setRestoredScopeNote(snap.scopeNote);
+      setStarted(snap.started);
+      setLimitSec(snap.limitSec);
+      setIndex(snap.index);
+      setPicked(snap.picked);
+      setTyped(snap.typed);
+      setRevealed(snap.revealed);
+      setChecked(snap.checked);
+      setScore(snap.score);
+      setAnswered(snap.answered);
+      setSections(snap.sections);
+      setWrongModules(snap.wrongModules);
+      setNotice("已恢复上次位置");
+    },
   );
   const current = questions[index];
+  useEffect(() => {
+    if (!started || !current) return;
+    if (type === "listening" && current.speakText) speak(current.speakText);
+    if (current.options.length === 0 && type !== "speaking" && type !== "writing") {
+      spellingRef.current?.focus();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [index, started]);
   const finished = started && (index >= questions.length && questions.length > 0 || remainSec === 0);
 
   useEffect(() => {
@@ -157,7 +241,11 @@ export function QuizSession({
   }, [started, limitSec]);
 
   useEffect(() => {
-    if (finished) finishedRef.current = true;
+    if (finished) {
+      finishedRef.current = true;
+      session.clear();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [finished]);
 
   const log = useMutation({
@@ -168,9 +256,11 @@ export function QuizSession({
             ? "chunk"
             : args.q.kind === "pattern"
               ? "pattern"
-              : args.q.kind === "knowledge"
-                ? "knowledge"
-                : "word",
+              : args.q.kind === "custom"
+                ? "custom"
+                : args.q.kind === "knowledge"
+                  ? "knowledge"
+                  : "word",
         itemId: args.q.itemId,
         quizType: type,
         correct: args.correct,
@@ -184,7 +274,7 @@ export function QuizSession({
       queryClient.invalidateQueries({ queryKey: ["stats"] });
       queryClient.invalidateQueries({ queryKey: ["course"] });
     },
-    onError: () => setNotice("答题记录保存失败，不影响继续。"),
+    onError: () => setNotice("记录保存失败"),
   });
 
   const header = (
@@ -193,7 +283,7 @@ export function QuizSession({
       backLabel="退出测验"
       onBack={onExit}
       right={
-        data.data && started
+        questions.length > 0 && started
           ? `${Math.min(index + 1, questions.length)} / ${questions.length} · 对 ${score}${
               remainSec !== null
                 ? ` · ${Math.floor(remainSec / 60)}:${String(remainSec % 60).padStart(2, "0")}`
@@ -205,7 +295,7 @@ export function QuizSession({
   );
   const wrap = "mx-auto w-full max-w-[720px] px-4 sm:px-6 lg:max-w-[840px] lg:px-8";
 
-  if (data.isPending) {
+  if (!session.ready || (data.isPending && !restoredQuestions)) {
     return (
       <div className={wrap}>
         {header}
@@ -213,11 +303,32 @@ export function QuizSession({
       </div>
     );
   }
-  if (data.error) {
+  if (data.error && !restoredQuestions) {
     return (
       <div className={wrap}>
         {header}
         <ErrorState message={data.error.message} onRetry={() => data.refetch()} />
+      </div>
+    );
+  }
+
+  if (questions.length === 0) {
+    return (
+      <div className={wrap}>
+        {header}
+        <div className="rounded-[20px] bg-[var(--surface)] p-6 text-center">
+          <p className="text-lg font-semibold">这个范围暂时出不了题</p>
+          <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
+            {restoredScopeNote || data.data?.scopeNote || "范围内没有可出题的条目。"}
+          </p>
+          <button
+            type="button"
+            onClick={onExit}
+            className="mt-5 min-h-12 rounded-[14px] bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--on-accent)]"
+          >
+            回测验中心换范围
+          </button>
+        </div>
       </div>
     );
   }
@@ -231,9 +342,9 @@ export function QuizSession({
             <Timer size={20} className="text-[var(--accent)]" /> 冲刺总测 · {questions.length} 题
           </p>
           <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
-            {data.data.scopeNote}
+            {restoredScopeNote || data.data?.scopeNote}
           </p>
-          <p className="mt-4 text-sm font-medium">限时（可选）</p>
+          <p className="mt-4 text-sm font-medium">限时</p>
           <div className="mt-2 grid grid-cols-3 gap-[2px] rounded-[10px] bg-[var(--fill)] p-[2px]" role="group" aria-label="总测限时选择">
             {[
               { sec: 0, label: "不限时" },
@@ -286,10 +397,10 @@ export function QuizSession({
           </p>
           <p className="mt-1 text-center text-sm leading-relaxed text-[var(--dim)]">
             {answered > 0 && score / answered >= 0.9
-              ? "保持率很好，可以适当加大每日新词或推进起始层。"
+              ? "保持率很好"
               : answered > 0 && score / answered >= 0.7
-                ? "在健康区间。答错的词汇/词块/句型已自动进生词本并提前抽查。"
-                : "错得有点多——答错的已自动进生词本提前抽查；先把到期复习清掉，新词可以暂时减量。"}
+                ? "答错的已进生词本"
+                : "答错的已进生词本，先清到期复习"}
           </p>
           {sectionRows.length > 0 && (
             <div className="mt-5 space-y-3" aria-label="各板块正确率">
@@ -311,7 +422,7 @@ export function QuizSession({
           )}
           {wrongModules.length > 0 && onOpenModule && (
             <div className="mt-5">
-              <p className="text-sm font-medium">拼读/句法错题回专栏查这一条：</p>
+              <p className="text-sm font-medium">错题查阅</p>
               <div className="mt-2 flex flex-wrap gap-2">
                 {[...new Set(wrongModules)].map((moduleId) => (
                   <button
@@ -338,7 +449,7 @@ export function QuizSession({
             </button>
             <button
               type="button"
-              onClick={onAgain}
+              onClick={() => { session.clear(); onAgain(); }}
               className="min-h-12 rounded-[14px] bg-[var(--fill)] px-5 py-2.5 font-semibold"
             >
               再来一组
@@ -370,9 +481,17 @@ export function QuizSession({
     // Knowledge questions are logged too, so 今日测验 / 统计测验正确率 /
     // 冲刺结算 share one口径 (server keeps them out of the生词本）.
     log.mutate({ q: current, correct, sentence });
+    // Picking an answer moves on by itself; 「下一题」 remains as a
+    // skip-the-wait escape, and wrong answers linger to read the note.
+    if (advanceTimer.current) window.clearTimeout(advanceTimer.current);
+    advanceTimer.current = window.setTimeout(
+      () => nextRef.current(),
+      correct ? 750 : 2000,
+    );
   };
 
   const next = () => {
+    if (advanceTimer.current) window.clearTimeout(advanceTimer.current);
     setIndex((i) => i + 1);
     setPicked(null);
     setTyped("");
@@ -381,27 +500,31 @@ export function QuizSession({
     setReflow("");
   };
 
+  nextRef.current = next;
   const isOutput = type === "speaking" || type === "writing";
 
   return (
     <div className={`${wrap} pb-10 md:pb-12`}>
       {header}
       <ProgressBar value={index} total={questions.length} />
-      <p className="mt-2 text-xs text-[var(--dim)]">{data.data.scopeNote}</p>
       {notice && (
-        <p role="alert" className="mt-2 rounded-[14px] bg-[var(--amber-soft)] p-3.5 text-sm text-[var(--amber)]">
+        <p role="status" className="mt-2 rounded-[10px] bg-[var(--amber-soft)] px-3 py-1.5 text-[13px] text-[var(--amber)]">
           {notice}
         </p>
       )}
 
       <article className="mt-3 rounded-[20px] bg-[var(--surface)] p-5 md:p-8">
-        <p className="text-[13px] font-semibold text-[var(--accent)]">
-          {current.section}
-        </p>
+        {type === "mixed" && (
+          <p className="text-[13px] font-semibold text-[var(--accent)]">
+            {current.section}
+          </p>
+        )}
         <p
           className={
             type === "meaning"
               ? "headword mt-1 text-3xl font-bold md:text-4xl"
+              : type === "zh2en" || type === "readfill"
+                ? "mt-1 text-2xl font-bold leading-snug md:text-3xl"
               : type === "cloze" || type === "reading"
                 ? "headword mt-1 text-[19px] font-medium leading-relaxed"
                 : "mt-1 text-[19px] font-semibold leading-relaxed"
@@ -410,7 +533,7 @@ export function QuizSession({
           {current.prompt}
         </p>
         {current.promptSub && (
-          <p className="headword mt-2 whitespace-pre-line text-[15px] leading-relaxed text-[var(--dim)]">
+          <p className="headword mt-1.5 whitespace-pre-line text-[14px] leading-relaxed text-[var(--dim)]">
             {current.promptSub}
           </p>
         )}
@@ -465,9 +588,7 @@ export function QuizSession({
         ) : isOutput ? (
           <div className="mt-5">
             <label htmlFor="output-input" className="text-sm font-medium">
-              {type === "speaking"
-                ? "先开口说出来；愿意的话把你说的写下来保存（可选）"
-                : "写一句自己的句子（会保存，下次抽查回显）"}
+              {type === "speaking" ? "开口说（可写下保存）" : "写一句"}
             </label>
             <textarea
               id="output-input"
@@ -494,7 +615,7 @@ export function QuizSession({
             )}
             {revealed && checked === null && (
               <div className="mt-4 rounded-[14px] bg-[var(--fill)] p-4">
-                <p className="text-sm text-[var(--dim)]">参考句（自评，不自动批改）</p>
+                <p className="text-sm text-[var(--dim)]">参考句</p>
                 <p className="headword mt-1 text-[17px] font-medium leading-relaxed">
                   {current.referenceText}
                 </p>
@@ -510,7 +631,7 @@ export function QuizSession({
                   <button
                     type="button"
                     onClick={() => settle(false, typed)}
-                    aria-label="自评还不能，进生词本提前抽查"
+                    aria-label="自评还不能"
                     className="min-h-12 rounded-[14px] bg-[var(--amber-soft)] px-3 py-2.5 font-semibold text-[var(--amber)]"
                   >
                     还不能
@@ -533,33 +654,99 @@ export function QuizSession({
             onSubmit={(e) => {
               e.preventDefault();
               if (checked !== null) return;
-              const ok =
-                typed.trim().toLowerCase() === current.answerText.toLowerCase();
-              settle(ok);
+              const norm = (t: string) =>
+                t.trim().toLowerCase().replace(/['\-\s]/g, "");
+              settle(norm(typed) === norm(current.answerText));
             }}
           >
-            <label htmlFor="spelling-input" className="text-sm font-medium">
-              拼出这个单词
+            {type === "readfill" && (
+              <div className="mb-3 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => speak(current.speakText || current.answerText)}
+                  aria-label="听这个单词的发音"
+                  className="inline-flex min-h-11 items-center gap-1.5 rounded-[12px] bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[var(--on-accent)]"
+                >
+                  <Volume2 size={16} /> 听发音
+                </button>
+                <span
+                  className="headword text-xl font-semibold tracking-[0.18em]"
+                  aria-label={
+                    hintMode === "first"
+                      ? `首字母 ${current.answerText.charAt(0)}，共 ${current.answerText.replace(/[^a-zA-Z]/g, "").length} 个字母`
+                      : `共 ${current.answerText.replace(/[^a-zA-Z]/g, "").length} 个字母，无首字母提示`
+                  }
+                >
+                  {current.answerText
+                    .split("")
+                    .map((ch, i) =>
+                      /[a-zA-Z]/.test(ch)
+                        ? hintMode === "first" && i === 0
+                          ? ch
+                          : "_"
+                        : ch,
+                    )
+                    .join(" ")}
+                </span>
+                <span
+                  className="ml-auto inline-flex rounded-[10px] bg-[var(--fill)] p-[2px]"
+                  role="group"
+                  aria-label="读词填空提示难度"
+                >
+                  {(
+                    [
+                      { value: "first", label: "首字母" },
+                      { value: "none", label: "无提示" },
+                    ] as const
+                  ).map(({ value, label }) => (
+                    <button
+                      key={value}
+                      type="button"
+                      aria-pressed={hintMode === value}
+                      aria-label={`提示难度${label}`}
+                      onClick={() => {
+                        setHintMode(value);
+                        storageSet("readfill-hint", value);
+                      }}
+                      className={`min-h-9 rounded-[8px] px-3 py-1 text-sm ${
+                        hintMode === value
+                          ? "bg-[var(--segmented-selected)] font-semibold shadow-[0_3px_8px_rgba(0,0,0,0.12)]"
+                          : "text-[var(--dim)]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </span>
+              </div>
+            )}
+            <label htmlFor="spelling-input" className="sr-only">
+              拼写
             </label>
             <input
+              ref={spellingRef}
               id="spelling-input"
+              aria-label="拼写"
               value={typed}
               disabled={checked !== null}
-              onChange={(e) => setTyped(e.target.value)}
+              onChange={(e) => {
+                const value = e.target.value;
+                setTyped(value);
+                if (
+                  checked === null &&
+                  value.trim().length >= current.answerText.trim().length &&
+                  value.trim()
+                ) {
+                  const norm = (t: string) =>
+                    t.trim().toLowerCase().replace(/['\-\s]/g, "");
+                  settle(norm(value) === norm(current.answerText));
+                }
+              }}
               autoCapitalize="none"
               autoCorrect="off"
               placeholder="type the word…"
               className="headword mt-1.5 w-full rounded-[12px] bg-[var(--fill)] px-4 py-3 text-lg outline-none focus:ring-2 focus:ring-[var(--accent)]/40"
             />
-            {checked === null && (
-              <button
-                type="submit"
-                disabled={!typed.trim()}
-                className="mt-3 min-h-12 w-full rounded-[14px] bg-[var(--accent)] py-3 font-semibold text-[var(--on-accent)] disabled:opacity-40"
-              >
-                检查
-              </button>
-            )}
           </form>
         )}
 
@@ -567,11 +754,9 @@ export function QuizSession({
           <div className="mt-5 hairline-t pt-4">
             <p className={`font-semibold ${checked ? "text-[var(--green)]" : "text-[var(--danger)]"}`}>
               {checked
-                ? isOutput
-                  ? "自评通过，造句已保存"
-                  : "答对了"
+                ? "答对了"
                 : isOutput
-                  ? "已记为还不能，进生词本提前抽查"
+                  ? "还不能"
                   : `正确答案：${current.answerText}`}
             </p>
             <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
@@ -592,11 +777,6 @@ export function QuizSession({
                 {reflow}
               </p>
             )}
-            {checked && current.kind !== "knowledge" && (
-              <p className="mt-2 text-sm text-[var(--dim)]">
-                答对只记计数，不延长抽查间隔。
-              </p>
-            )}
             {!checked && current.kind === "knowledge" && current.moduleId && onOpenModule && (
               <button
                 type="button"
@@ -604,7 +784,7 @@ export function QuizSession({
                 aria-label="打开知识专栏对应条目"
                 className="mt-2 block min-h-11 text-sm font-semibold text-[var(--accent)]"
               >
-                去知识专栏查这一条 ›
+                查这一条 ›
               </button>
             )}
             <button
