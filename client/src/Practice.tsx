@@ -53,7 +53,7 @@ export const PRACTICE_META: Record<
   PracticeMode,
   { title: string; hint: string }
 > = {
-  listen: { title: "随身听", hint: "碎片时间纯听队列，不操作不记账" },
+  listen: { title: "随身听", hint: "纯听队列，标记不熟/认识才记账" },
   dictation: { title: "听写", hint: "播报拼写，错词自动重现并进生词本" },
   match: { title: "对对碰", hint: "英文卡配中文卡，8 对一局" },
 };
@@ -370,7 +370,7 @@ function ListenPlayer({
   const current = items[Math.min(index, Math.max(0, items.length - 1))];
 
   const session = useSessionSnapshot(
-    "practice-listen",
+    `practice-listen-${quizScopeKey(scope)}`,
     items.length > 0
       ? {
           localDate: todayLocal(),
@@ -796,7 +796,7 @@ function ListenPlayer({
               <button
                 type="button"
                 disabled={Boolean(marked[itemKey(current)])}
-                aria-label={`标记 ${current.word} 不熟，进生词本`}
+                aria-label={prefs.hideText ? "标记当前条目不熟，进生词本" : `标记 ${current.word} 不熟，进生词本`}
                 onClick={() => {
                   setMarked((m) => ({ ...m, [itemKey(current)]: "unknown" }));
                   log.mutate({ item: current, quizType: "listen", correct: false });
@@ -810,7 +810,7 @@ function ListenPlayer({
               <button
                 type="button"
                 disabled={Boolean(marked[itemKey(current)])}
-                aria-label={`标记 ${current.word} 认识，只计数`}
+                aria-label={prefs.hideText ? "标记当前条目认识，记一次答对" : `标记 ${current.word} 认识，记一次答对`}
                 onClick={() => {
                   setMarked((m) => ({ ...m, [itemKey(current)]: "known" }));
                   log.mutate({ item: current, quizType: "listen", correct: true });
@@ -935,12 +935,17 @@ function ListenPlayer({
 
 // ---------- 听写 ----------
 
+type DictationHide = "en" | "zh" | "both" | "ipa";
+type DictationLayout = "split" | "per10" | "twoCol";
+
 interface DictationPrefs {
   content: "en" | "zh" | "both";
   times: number;
   gap: "short" | "mid" | "long";
   mode: "screen" | "paper";
   count: number;
+  hide: DictationHide;
+  layout: DictationLayout;
 }
 
 const DICTATION_DEFAULTS: DictationPrefs = {
@@ -949,6 +954,15 @@ const DICTATION_DEFAULTS: DictationPrefs = {
   gap: "mid",
   mode: "screen",
   count: 10,
+  hide: "en",
+  layout: "split",
+};
+
+const HIDE_LABELS: Record<DictationHide, string> = {
+  en: "遮英文",
+  zh: "遮中文",
+  both: "双遮",
+  ipa: "音标提示",
 };
 
 const GAP_MS = { short: 600, mid: 1400, long: 2600 } as const;
@@ -958,32 +972,89 @@ interface DictationEntry {
   retry: boolean;
 }
 
-function downloadDictationList(items: PracticeItem[]) {
-  const lines = [
-    "默写清单（听写）",
-    `共 ${items.length} 条 · ${todayLocal()}`,
-    "",
-    ...items.map(
-      (item, i) => `${i + 1}. ${stripPos(item.meaning)}    ____________________`,
-    ),
-    "",
-    "—— 答案（写完再看）——",
-    ...items.map(
-      (item, i) => `${i + 1}. ${item.word}  ${item.meaningsZh}`,
-    ),
-  ];
+/**
+ * 默写纸导出（第 4 批）：范围（听写范围）× 隐藏模式 × 拆分打印。
+ * 生成自包含打印页 HTML（浏览器打开即可打印/另存 PDF），题目与
+ * 答案分页，答案不在题目页出现。返回是否成功触发下载。
+ */
+function downloadDictationSheet(
+  items: PracticeItem[],
+  hide: DictationHide,
+  layout: DictationLayout,
+): boolean {
+  const esc = (t: string) =>
+    t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const promptOf = (item: PracticeItem): string => {
+    if (hide === "zh") return item.word;
+    if (hide === "both") return "";
+    if (hide === "ipa") {
+      const ipa = item.ipaUk || item.ipaUs;
+      return [ipa, stripPos(item.meaning)].filter(Boolean).join("  ");
+    }
+    return stripPos(item.meaning);
+  };
+  const questionRow = (item: PracticeItem, i: number) =>
+    `<div class="row"><span class="no">${i + 1}.</span><span class="prompt">${esc(promptOf(item))}</span><span class="blank"></span></div>`;
+  const answerRow = (item: PracticeItem, i: number) =>
+    `<div class="row answer"><span class="no">${i + 1}.</span><span class="word">${esc(item.word)}</span><span class="ipa">${esc(item.ipaUk || item.ipaUs)}</span><span class="mean">${esc(item.meaningsZh)}</span></div>`;
+  const chunk = <T,>(arr: T[], size: number): T[][] => {
+    const out: T[][] = [];
+    for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+    return out;
+  };
+  const pageSize = layout === "per10" ? 10 : items.length;
+  const gridCls = layout === "twoCol" ? "grid two" : "grid";
+  const questionPages = chunk(items, pageSize)
+    .map(
+      (page, pi) =>
+        `<section class="page"><h1>默写纸 · ${HIDE_LABELS[hide]}</h1><p class="meta">${todayLocal()} · 共 ${items.length} 条${layout === "per10" ? ` · 第 ${pi + 1} 页` : ""} · 姓名 __________ 日期 __________</p><div class="${gridCls}">${page.map((item, i) => questionRow(item, pi * pageSize + i)).join("")}</div></section>`,
+    )
+    .join("");
+  const answerPages = chunk(items, pageSize)
+    .map(
+      (page, pi) =>
+        `<section class="page"><h1>答案（写完再看）</h1><p class="meta">${todayLocal()} · 共 ${items.length} 条${layout === "per10" ? ` · 第 ${pi + 1} 页` : ""}</p><div class="${gridCls}">${page.map((item, i) => answerRow(item, pi * pageSize + i)).join("")}</div></section>`,
+    )
+    .join("");
+  const html = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>默写纸 ${todayLocal()}</title>
+<style>
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; color: #111; margin: 24px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .meta { color: #666; font-size: 13px; margin: 0 0 18px; }
+  .page { page-break-after: always; }
+  .page:last-child { page-break-after: auto; }
+  .grid { display: grid; grid-template-columns: 1fr; gap: 0 32px; }
+  .grid.two { grid-template-columns: 1fr 1fr; }
+  .row { display: flex; align-items: baseline; gap: 8px; min-height: 44px; border-bottom: 1px solid #ddd; padding: 8px 0; }
+  .no { color: #888; width: 28px; flex-shrink: 0; text-align: right; }
+  .prompt { min-width: 120px; }
+  .blank { flex: 1; border-bottom: 1px solid #999; min-height: 20px; }
+  .answer .word { font-family: Georgia, serif; font-weight: 700; font-size: 17px; }
+  .answer .ipa { color: #666; }
+  .answer .mean { color: #333; }
+  .toolbar { margin-bottom: 16px; }
+  .toolbar button { font-size: 15px; padding: 10px 18px; border-radius: 10px; border: 0; background: #0066d6; color: #fff; cursor: pointer; }
+  @page { size: A4; margin: 16mm; }
+  @media print { .toolbar { display: none; } body { margin: 0; } }
+</style></head><body>
+<div class="toolbar"><button onclick="window.print()">打印 / 另存 PDF</button></div>
+${questionPages}
+${answerPages}
+</body></html>`;
   try {
-    const blob = new Blob([lines.join("\n")], {
-      type: "text/plain;charset=utf-8",
-    });
+    const blob = new Blob([html], { type: "text/html;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `默写清单-${todayLocal()}.txt`;
+    a.download = `默写纸-${todayLocal()}-${HIDE_LABELS[hide]}.html`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    return true;
   } catch {
-    // 下载被拦截时静默，界面另有清单可看
+    return false;
   }
 }
 
@@ -1039,7 +1110,7 @@ function Dictation({
   }, [entries, wrongKeys]);
 
   const session = useSessionSnapshot(
-    "practice-dictation",
+    `practice-dictation-${quizScopeKey(scope)}`,
     phase === "playing" && entries.length > 0
       ? {
           localDate: todayLocal(),
@@ -1047,6 +1118,9 @@ function Dictation({
           prefs,
           entries,
           index,
+          typed,
+          feedback,
+          revealed,
           results,
           wrongKeys,
           scopeNote,
@@ -1058,6 +1132,9 @@ function Dictation({
       prefsRef.current = snap.prefs;
       setEntries(snap.entries);
       setIndex(Math.min(snap.index, Math.max(0, snap.entries.length - 1)));
+      setTyped(snap.typed ?? "");
+      setFeedback(snap.feedback ?? null);
+      setRevealed(snap.revealed ?? false);
       setResults(snap.results);
       setWrongKeys(snap.wrongKeys);
       setScopeNote(snap.scopeNote);
@@ -1285,6 +1362,31 @@ function Dictation({
                 onChange={(mode) => updatePrefs({ ...prefs, mode })}
               />
             </SettingRow>
+            <SettingRow label="默写隐藏">
+              <Segmented
+                label="默写纸隐藏模式"
+                value={prefs.hide}
+                options={[
+                  { value: "en", label: "遮英文" },
+                  { value: "zh", label: "遮中文" },
+                  { value: "both", label: "双遮" },
+                  { value: "ipa", label: "音标" },
+                ]}
+                onChange={(hide) => updatePrefs({ ...prefs, hide })}
+              />
+            </SettingRow>
+            <SettingRow label="打印拆分">
+              <Segmented
+                label="默写纸打印拆分"
+                value={prefs.layout}
+                options={[
+                  { value: "split", label: "题答分页" },
+                  { value: "per10", label: "每页10条" },
+                  { value: "twoCol", label: "双栏" },
+                ]}
+                onChange={(layout) => updatePrefs({ ...prefs, layout })}
+              />
+            </SettingRow>
             <SettingRow label="题量">
               <Segmented
                 label="听写题量"
@@ -1325,7 +1427,7 @@ function Dictation({
           <button
             type="button"
             disabled={fetchSet.isPending}
-            aria-label="导出本组默写清单"
+            aria-label={`导出默写纸打印页，${HIDE_LABELS[prefs.hide]}`}
             onClick={() =>
               fetchSet.mutate(
                 { shuffle: false },
@@ -1335,15 +1437,19 @@ function Dictation({
                       setNotice(res.scopeNote);
                       return;
                     }
-                    downloadDictationList(res.items);
-                    setNotice(`已导出 ${res.items.length} 条`);
+                    const ok = downloadDictationSheet(res.items, prefs.hide, prefs.layout);
+                    setNotice(
+                      ok
+                        ? `已导出默写纸 ${res.items.length} 条（${HIDE_LABELS[prefs.hide]}，打开文件可打印/另存 PDF）`
+                        : "导出失败：下载被拦截，请重试",
+                    );
                   },
                 },
               )
             }
             className="mt-2 inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-[14px] bg-[var(--fill)] py-2.5 font-semibold"
           >
-            <Download size={17} /> 导出默写清单
+            <Download size={17} /> 导出默写纸（打印页）
           </button>
         </section>
       </div>
@@ -1426,17 +1532,18 @@ function Dictation({
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                aria-label="导出本组默写清单"
-                onClick={() =>
-                  downloadDictationList(
-                    entries
-                      .filter((e) => !e.retry)
-                      .map((e) => e.item),
-                  )
-                }
+                aria-label={`导出本组默写纸打印页，${HIDE_LABELS[prefs.hide]}`}
+                onClick={() => {
+                  const ok = downloadDictationSheet(
+                    entries.filter((e) => !e.retry).map((e) => e.item),
+                    prefs.hide,
+                    prefs.layout,
+                  );
+                  setNotice(ok ? "已导出默写纸（打开文件可打印/另存 PDF）" : "导出失败：下载被拦截，请重试");
+                }}
                 className="inline-flex min-h-12 items-center justify-center gap-1.5 rounded-[14px] bg-[var(--fill)] py-2.5 font-semibold"
               >
-                <Download size={16} /> 默写清单
+                <Download size={16} /> 默写纸
               </button>
               <button
                 type="button"
@@ -1685,10 +1792,39 @@ function MatchGame({
       }),
     staleTime: Infinity,
   });
-  const items = useMemo(() => data.data?.items ?? [], [data.data]);
+  const [restoredMatch, setRestoredMatch] = useState<{ items: PracticeItem[] } | null>(null);
+  const restoredRoundRef = useRef<number | null>(null);
+  const items = useMemo(() => restoredMatch?.items ?? data.data?.items ?? [], [restoredMatch, data.data]);
+  const matchSession = useSessionSnapshot(
+    `practice-match-${quizScopeKey(scope)}`,
+    cards.length > 0 && !finished
+      ? {
+          localDate: todayLocal(), scope, round, items, cards,
+          selected, matched: [...matched], wrongLogged: [...wrongLogged],
+          wrongItems, steps, errors, elapsed,
+        }
+      : null,
+    (snap) => {
+      restoredRoundRef.current = snap.round;
+      setScope(snap.scope);
+      setRound(snap.round);
+      setRestoredMatch({ items: snap.items });
+      setCards(snap.cards);
+      setSelected(snap.selected);
+      setMatched(new Set(snap.matched));
+      setWrongLogged(new Set(snap.wrongLogged));
+      setWrongItems(snap.wrongItems);
+      setSteps(snap.steps);
+      setErrors(snap.errors);
+      setElapsed(snap.elapsed);
+      setStartedAt(snap.steps > 0 ? Date.now() - snap.elapsed * 1000 : null);
+      setNotice("已恢复上次对局");
+    },
+  );
   const itemsKey = `${round}:${quizScopeKey(scope)}:${items.map(itemKey).join(",")}`;
 
   useEffect(() => {
+    if (restoredRoundRef.current === round && restoredMatch) return;
     if (items.length === 0) {
       setCards([]);
       return;
@@ -1792,6 +1928,7 @@ function MatchGame({
       log.mutate({ item: card.item, quizType: "match", correct: true });
       if (nextMatched.size >= items.length) {
         setFinished(true);
+        matchSession.clear();
         if (startedAt !== null) {
           setElapsed(Math.max(1, Math.round((Date.now() - startedAt) / 1000)));
         }

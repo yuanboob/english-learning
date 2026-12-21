@@ -1,3 +1,4 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronDown, ChevronLeft, Volume2 } from "lucide-react";
 import {
 useCallback,
@@ -8,6 +9,7 @@ type ReactNode,
 } from "react";
 import { api, type ApiResponse } from "./api";
 import { speak } from "./speech";
+import { TOPIC_LABELS as TOPIC_LABELS_ZH } from "../../server/src/item-types";
 export {
   ACCENT_META,
   PronunciationRow,
@@ -28,13 +30,11 @@ export {
 
 export type Home = ApiResponse<typeof api, "getHome">;
 export type Settings = Home["settings"];
-export type StudyItem = ApiResponse<typeof api, "getStudyQueue">["items"][number];
-export type Word = StudyItem["word"];
-export type ChunkItem = ApiResponse<typeof api, "getChunkQueue">["items"][number];
-export type Chunk = ChunkItem["chunk"];
-export type PatternItem = ApiResponse<typeof api, "getPatternQueue">["items"][number];
-export type SentencePattern = PatternItem["pattern"];
-export type Progress = NonNullable<StudyItem["progress"]>;
+// 详情形状从详情动作派生（旧队列动作已下线）。
+export type Word = ApiResponse<typeof api, "getWord">["word"];
+export type Chunk = ApiResponse<typeof api, "getChunk">["chunk"];
+export type SentencePattern = ApiResponse<typeof api, "getPattern">["pattern"];
+export type Progress = NonNullable<ApiResponse<typeof api, "getWord">["progress"]>;
 export type QuizQuestion = ApiResponse<typeof api, "getQuiz">["questions"][number];
 export type Stats = ApiResponse<typeof api, "getStats">;
 export type Grade = "again" | "hard" | "good" | "easy";
@@ -68,12 +68,26 @@ export type LearningIntensity = "auto" | "D1" | "D2" | "D3";
 
 export interface CourseLoadCourse {
   id: string;
+  name?: string;
   dailyAmount: number;
   active: boolean;
   archived: boolean;
   total: number;
   kinds: { word: number; chunk: number; pattern: number; custom: number };
+  courseType?: string;
+  loadCoefficient?: number;
 }
+
+/** 课程类型中文名（材料五型 + 词表两型，旧七型兼容）。 */
+export const COURSE_TYPE_LABELS: Record<string, string> = {
+  vocabulary: "词汇",
+  chunk: "词块",
+  sentence: "句子",
+  passage: "短文",
+  dialogue: "情景对话",
+  mixed: "混合",
+  skill: "技能",
+};
 
 /**
  * 负荷估算只认课程口径（设置真值归一后全局每日量不再是真值）：
@@ -115,12 +129,19 @@ export function courseLoadEstimate(
   const perItem = (course: CourseLoadCourse | undefined): number => {
     if (!course || course.total <= 0) return newWordPerItem;
     const k = course.kinds;
-    return (
+    const base =
       ((k.word + k.custom) * newWordPerItem +
         k.chunk * LOAD_MINUTES.chunk +
         k.pattern * LOAD_MINUTES.pattern) /
-      course.total
-    );
+      course.total;
+    // 类型系数：句子 2 / 短文 6 / 对话 4 / 混合 2（词块已按 kinds
+    // 加权，不重复乘；词汇/技能系数 1）。
+    const coef =
+      course.courseType === "chunk" || course.courseType === "vocabulary" ||
+      course.courseType === "skill"
+        ? 1
+        : (course.loadCoefficient ?? 1);
+    return base * coef;
   };
   const current = args.courses.find((c) => c.id === args.currentId);
   const otherActive = args.courses.filter(
@@ -143,9 +164,30 @@ export function courseLoadEstimate(
     (settings.dailyMinutes - otherMinutes - reviewMinutes) / perItem(current),
   );
   const suggestedCurrentDaily = Math.max(1, rawSuggested);
-  // 其他在学+到期本身已超预算时，调低当前课也对不齐，不给误导按钮。
+  // 其他在学+到期本身已超预算时，调低当前课也对不齐：此时一键
+  // 对齐改为移出其他在学（进度保留），入口不再消失。
   const alignable = rawSuggested >= 1;
+  // 超载拆分：本课 + 每门其他在学课各占多少，警告逐门列明。
+  const breakdown = [
+    ...(current && !current.archived
+      ? [{
+          id: current.id,
+          name: current.name ?? "本课",
+          daily: args.currentTodayNew,
+          minutes: Math.round(currentMinutes),
+          isCurrent: true,
+        }]
+      : []),
+    ...otherActive.map((c) => ({
+      id: c.id,
+      name: c.name ?? c.id,
+      daily: c.dailyAmount,
+      minutes: Math.round(c.dailyAmount * perItem(c)),
+      isCurrent: false,
+    })),
+  ];
   return {
+    breakdown,
     estimatedMinutes,
     currentMinutes: Math.round(currentMinutes),
     otherMinutes: Math.round(otherMinutes),
@@ -322,27 +364,7 @@ export function useRecallTimer(paused: boolean) {
   return { lockedMs, reset, lock };
 }
 
-export const TOPIC_LABELS: Record<string, string> = {
-  daily: "日常",
-  society: "社会",
-  thinking: "思维",
-  nature: "自然",
-  health: "健康",
-  emotion: "情感",
-  work: "工作",
-  economy: "经济",
-  government: "政府",
-  science: "科学",
-  education: "教育",
-  travel: "旅行",
-  technology: "科技",
-  arts: "艺术",
-  city: "城市",
-  sport: "运动",
-  media: "媒体",
-  environment: "环境",
-  history: "历史",
-};
+export const TOPIC_LABELS: Record<string, string> = TOPIC_LABELS_ZH;
 
 export const STATUS_LABELS: Record<string, string> = {
   new: "未学",
@@ -515,7 +537,7 @@ export function FamiliarityMarks({
         </span>
       </span>
       {caption && captionText && (
-        <span className="mt-1 whitespace-nowrap text-[11px] leading-tight text-[var(--dim)]">
+        <span className="mt-1 whitespace-nowrap text-[12px] leading-tight text-[var(--dim)]">
           {captionText}
         </span>
       )}
@@ -629,6 +651,14 @@ export function Badge({ children, tone }: { children: ReactNode; tone?: "accent"
   );
 }
 
+export function ActiveBadge() {
+  return (
+    <span className="inline-flex items-center gap-0.5 rounded-md bg-[#ff9500] px-1.5 py-0.5 text-xs font-bold leading-snug text-white">
+      主动
+    </span>
+  );
+}
+
 export function SectionTitle({ children, right }: { children: ReactNode; right?: ReactNode }) {
   return (
     <div className="mb-2 flex items-baseline justify-between px-0.5">
@@ -710,18 +740,219 @@ export function Highlighted({ text, word }: { text: string; word: string }) {
   );
 }
 
+
+// ---------- 例句成分轻标注 + 交叉索引 chips（第 4 批） ----------
+// 轻标注是启发式：找第一个谓语动词（助动词/系动词/常见动词及屈折），
+// 之前为主语、动词短语为谓语、之后为宾语/表语；找不到谓语就不标，
+// 不硬凑。开关存 settings.sentenceParseEnabled，默认关保持极简。
+
+const AUX_VERBS = new Set(
+  "am is are was were be been being have has had do does did will would shall should can could may might must".split(" "),
+);
+const LINK_VERBS = new Set(
+  "am is are was were be been being seem seems seemed become becomes became get gets got feel feels felt look looks looked sound sounds sounded taste tastes tasted smell smells smelled stay stays stayed remain remains remained grow grows grew turn turns turned".split(" "),
+);
+const COMMON_VERBS = new Set(
+  ("go goes went come comes came take takes took make makes made get gets got give gives gave see sees saw know knows knew think thinks thought want wants wanted use uses used find finds found tell tells told work works worked call calls called try tries tried ask asks asked need needs needed feel feels felt become becomes became leave leaves left put puts mean means meant keep keeps kept let lets begin begins began help helps helped talk talks talked turn turns turned start starts started show shows showed hear hears heard play plays played run runs ran move moves moved live lives lived bring brings brought happen happens happened write writes wrote sit sits sat stand stands stood lose loses lost pay pays paid meet meets met continue continues continued set sets learn learns learned change changes changed lead leads led understand understands understood watch watches watched follow follows followed stop stops stopped create creates created speak speaks spoke read reads allow allows allowed add adds added spend spends spent grow grows grew open opens opened walk walks walked win wins won teach teaches taught offer offers offered remember remembers remembered consider considers considered appear appears appeared buy buys bought wait waits waited serve serves served die dies died send sends sent build builds built stay stays stayed fall falls fell cut cuts reach reaches reached kill kills killed remain remains remained love loves loved like likes liked hope hopes hoped enjoy enjoys enjoyed finish finishes finished decide decides decided agree agrees agreed disagree disagrees disagreed depend depends depended belong belongs belonged arrive arrives arrived happen happens happened matter matters mattered exist exists existed improve improves improved develop develops developed provide provides provided include includes included contain contains contained support supports supported produce produces produced choose chooses chose explain explains explained suggest suggests suggested require requires required report reports reported receive receives received return returns returned pick picks picked carry carries carried break breaks broke catch catches caught draw draws drew eat eats ate drink drinks drank sleep sleeps slept drive drives drove forget forgets forgot forgive forgives forgave hide hides hid hold holds held hurt hurts lay lays laid lend lends lent rise rises rose shake shakes shook shine shines shone sing sings sang sink sinks sank steal steals stole swim swims swam throw throws threw wake wakes woke wear wears wore").split(" "),
+);
+
+function isVerbToken(raw: string): boolean {
+  const t = raw.toLowerCase().replace(/[^a-z']/g, "");
+  if (!t) return false;
+  if (AUX_VERBS.has(t) || COMMON_VERBS.has(t)) return true;
+  if (t.endsWith("n't")) return true;
+  // 规则屈折：-ed / -ing 且词干像动词（长度与元音粗筛，避免名词误判过多）
+  if (/^[a-z]{3,}ed$/.test(t) || /^[a-z]{3,}ing$/.test(t)) return true;
+  return false;
+}
+
+export function ParsedSentence({ text }: { text: string }) {
+  const tokens = text.match(/[A-Za-z]+(?:'[A-Za-z]+)?|[^A-Za-z]+/g) ?? [text];
+  const wordIdx = tokens
+    .map((t, i) => (/^[A-Za-z]/.test(t) ? i : -1))
+    .filter((i) => i >= 0);
+  // 谓语起点：第一个动词词（跳过句首 There/It 后的系动词也算谓语）
+  let verbPos = -1;
+  for (let k = 0; k < wordIdx.length; k += 1) {
+    const tok = tokens[wordIdx[k] as number] as string;
+    if (isVerbToken(tok)) {
+      verbPos = k;
+      break;
+    }
+  }
+  if (verbPos <= 0) return <>{text}</>;
+  // 谓语短语：连续助动词/not/副词 + 主动词，至多延伸 3 个词
+  let verbEnd = verbPos;
+  while (verbEnd + 1 < wordIdx.length && verbEnd - verbPos < 3) {
+    const next = (tokens[wordIdx[verbEnd + 1] as number] as string).toLowerCase();
+    const cur = (tokens[wordIdx[verbEnd] as number] as string).toLowerCase();
+    if (
+      AUX_VERBS.has(cur) &&
+      (isVerbToken(next) || next === "not" || next.endsWith("ly"))
+    ) {
+      verbEnd += 1;
+    } else break;
+  }
+  const verbStartTok = wordIdx[verbPos] as number;
+  const verbEndTok = wordIdx[verbEnd] as number;
+  const mainVerb = (tokens[verbEndTok] as string).toLowerCase();
+  const objectLabel = LINK_VERBS.has(mainVerb) ? "表语" : "宾语";
+  // 祈使句 Please + 动词：Please 不是主语，不标。
+  const pleasePrefix =
+    verbPos === 1 &&
+    (tokens[wordIdx[0] as number] as string).toLowerCase() === "please";
+  const subject = pleasePrefix
+    ? ""
+    : tokens.slice(0, verbStartTok).join("").trim();
+  const predicate = tokens.slice(verbStartTok, verbEndTok + 1).join("").trim();
+  const rest = tokens.slice(verbEndTok + 1).join("").trim();
+  const span = (label: string, value: string, cls: string) =>
+    value ? (
+      <span className="mx-0.5 inline-block align-baseline">
+        <span className={`border-b-2 pb-0.5 ${cls}`}>{value}</span>
+        <span className="ml-0.5 align-super font-sans text-[10px] font-semibold text-[var(--dim)]">
+          {label}
+        </span>
+      </span>
+    ) : null;
+  return (
+    <span aria-label={text}>
+      {pleasePrefix && <span>Please </span>}
+      {span("主语", subject, "border-[#007aff]")}
+      {span("谓语", predicate, "border-[#ff3b30]")}
+      {span(objectLabel, rest, "border-[#34c759]")}
+    </span>
+  );
+}
+
+export function useSentenceParse(): {
+  enabled: boolean;
+  toggle: () => void;
+  pending: boolean;
+} {
+  const queryClient = useQueryClient();
+  const today = todayLocal();
+  const home = useQuery({
+    queryKey: ["home", today],
+    queryFn: () => api.getHome({ localDate: today, tzOffsetMinutes: tzOffsetMinutes() }),
+    staleTime: 30_000,
+  });
+  const enabled = home.data?.settings.sentenceParseEnabled ?? false;
+  const save = useMutation({
+    mutationFn: (next: boolean) => api.updateSettings({ sentenceParseEnabled: next }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["home"] }),
+  });
+  return {
+    enabled,
+    pending: save.isPending,
+    toggle: () => {
+      if (!save.isPending) save.mutate(!enabled);
+    },
+  };
+}
+
+export function SentenceParseToggle() {
+  const { enabled, toggle, pending } = useSentenceParse();
+  return (
+    <button
+      type="button"
+      aria-pressed={enabled}
+      aria-label={enabled ? "关闭例句成分标注" : "打开例句成分标注（主语谓语宾语）"}
+      disabled={pending}
+      onClick={toggle}
+      className={`min-h-9 rounded-full px-2.5 py-1 text-[13px] font-medium disabled:opacity-50 ${
+        enabled ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--fill)] text-[var(--dim)]"
+      }`}
+    >
+      成分
+    </button>
+  );
+}
+
+export interface RelatedChunkChip { id: string; chunk: string; meaningsZh: string; cefr: string }
+export interface RelatedPatternChip { id: string; pattern: string; meaningsZh: string; cefr: string; group: string }
+
+/** 交叉索引一行 chips：词块↔句型↔头词互跳，点开详情返回原处（详情栈）。 */
+export function RelatedChips({
+  chunks = [],
+  patterns = [],
+  headWords = [],
+  onOpenWord,
+  onOpenChunk,
+  onOpenPattern,
+}: {
+  chunks?: RelatedChunkChip[];
+  patterns?: RelatedPatternChip[];
+  headWords?: { id: number; word: string; cefr: string }[];
+  onOpenWord?: (id: number) => void;
+  onOpenChunk?: (id: string) => void;
+  onOpenPattern?: (id: string) => void;
+}) {
+  if (chunks.length === 0 && patterns.length === 0 && headWords.length === 0) return null;
+  const chipCls =
+    "headword inline-flex min-h-10 max-w-full items-center gap-1 rounded-full bg-[var(--fill)] px-3 py-1.5 text-sm font-medium";
+  return (
+    <div className="mt-3" aria-label="相关条目">
+      <p className="mb-1.5 text-xs font-semibold tracking-wide text-[var(--dim)]">相关</p>
+      <div className="flex flex-wrap gap-1.5">
+        {headWords.map((h) => (
+          <button
+            key={`w-${h.id}`}
+            type="button"
+            disabled={!onOpenWord}
+            onClick={() => onOpenWord?.(h.id)}
+            aria-label={`查看头词 ${h.word}`}
+            className={chipCls}
+          >
+            <span className="truncate">{h.word}</span>
+            <span className="shrink-0 text-xs text-[var(--dim)]">{h.cefr}</span>
+          </button>
+        ))}
+        {chunks.slice(0, 4).map((c) => (
+          <button
+            key={`c-${c.id}`}
+            type="button"
+            disabled={!onOpenChunk}
+            onClick={() => onOpenChunk?.(c.id)}
+            aria-label={`查看相关词块 ${c.chunk}，${c.meaningsZh}`}
+            className={chipCls}
+          >
+            <span className="shrink-0 font-sans text-[11px] font-semibold text-[var(--accent)]">词块</span>
+            <span className="truncate">{c.chunk}</span>
+          </button>
+        ))}
+        {patterns.slice(0, 4).map((pat) => (
+          <button
+            key={`p-${pat.id}`}
+            type="button"
+            disabled={!onOpenPattern}
+            onClick={() => onOpenPattern?.(pat.id)}
+            aria-label={`查看相关${pat.group} ${pat.pattern}，${pat.meaningsZh}`}
+            className={chipCls}
+          >
+            <span className="shrink-0 font-sans text-[11px] font-semibold text-[var(--amber)]">句型</span>
+            <span className="truncate">{pat.pattern}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function ExampleBlock({
   en,
   zh,
   word,
   senseNo,
   showZh,
+  parse = false,
 }: {
   en: string;
   zh: string;
   word?: string;
   senseNo?: number;
   showZh: boolean;
+  parse?: boolean;
 }) {
   return (
     <div className="flex items-start justify-between gap-3">
@@ -732,7 +963,7 @@ function ExampleBlock({
               {senseNo + 1}
             </span>
           )}
-          {word ? <Highlighted text={en} word={word} /> : en}
+          {parse ? <ParsedSentence text={en} /> : word ? <Highlighted text={en} word={word} /> : en}
         </p>
         {showZh && <p className="mt-1 text-[15px] leading-relaxed text-[var(--dim)]">{zh}</p>}
       </div>
@@ -775,6 +1006,7 @@ export function WordBody({
   const senses = parseSenses(word);
   const collocations = parseCollocations(word.collocations);
   const [showZh, setShowZh] = useState(true);
+  const sentenceParse = useSentenceParse();
   const tabs: { key: WordTab; label: string }[] = [
     ...(collocations.length ? [{ key: "collocations" as const, label: "搭配" }] : []),
     ...(word.familyWords.length || word.wordFamily
@@ -1038,6 +1270,35 @@ export function WordBody({
         ))}
       </div>
 
+      {word.rootFamily && (
+        <div className="mt-3 flex flex-wrap items-center gap-1.5" aria-label={`词根 ${word.rootFamily.root} 词族`}>
+          <span className="text-[13px] font-semibold text-[var(--dim)]">
+            词根 <span className="headword text-[var(--accent)]">{word.rootFamily.root}</span>
+            {" · "}{word.rootFamily.meaning}
+          </span>
+          {word.rootFamily.words.map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              disabled={!onOpenWord}
+              onClick={() => onOpenWord?.(f.id)}
+              aria-label={`查看同根词 ${f.word}，${f.meaningsZh}`}
+              className="headword min-h-10 rounded-full bg-[var(--accent-soft)] px-2.5 py-1 text-sm font-medium text-[var(--accent)] disabled:opacity-60"
+            >
+              {f.word}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <RelatedChips
+        chunks={word.relatedChunks}
+        patterns={word.relatedPatterns}
+        onOpenWord={onOpenWord}
+        onOpenChunk={onOpenChunk}
+        onOpenPattern={onOpenPattern}
+      />
+
       {/* Example + detail tabs: stacked on phone, two columns on large
           tablet where the card is wide enough for both. */}
       <div className={hideExamples ? "" : "@3xl:grid @3xl:grid-cols-2 @3xl:items-start @3xl:gap-6"}>
@@ -1045,6 +1306,7 @@ export function WordBody({
       <div className="mt-4 rounded-[16px] bg-[var(--surface-alt)] p-4 @3xl:mt-5">
         <div className="mb-2 flex min-h-9 items-center justify-between gap-3">
           <p className="text-[13px] font-semibold uppercase tracking-wide text-[var(--dim)]">例句</p>
+          <span className="ml-auto"><SentenceParseToggle /></span>
           <button
             type="button"
             aria-pressed={!showZh}
@@ -1063,6 +1325,7 @@ export function WordBody({
               word={word.word}
               senseNo={0}
               showZh={showZh}
+              parse={sentenceParse.enabled}
             />
           </div>
           {word.example2En && (
@@ -1073,6 +1336,7 @@ export function WordBody({
                 word={word.word}
                 senseNo={Math.min(1, senses.length - 1)}
                 showZh={showZh}
+                parse={sentenceParse.enabled}
               />
             </div>
           )}
@@ -1117,13 +1381,18 @@ export function ChunkBody({
   showAll,
   hideExamples = false,
   onOpenWord,
+  onOpenChunk,
+  onOpenPattern,
 }: {
   chunk: Chunk;
   showAll?: boolean;
   hideExamples?: boolean;
   onOpenWord?: (id: number) => void;
+  onOpenChunk?: (id: string) => void;
+  onOpenPattern?: (id: string) => void;
 }) {
   const collocations = parseCollocations(chunk.collocations);
+  const sentenceParse = useSentenceParse();
   return (
     <div className="grid gap-4 @xl:grid-cols-2 @xl:gap-5">
       <div className="@xl:col-span-2">
@@ -1136,6 +1405,16 @@ export function ChunkBody({
           {chunk.definitionEn}
         </p>
       </div>
+      <div className="@xl:col-span-2">
+        <RelatedChips
+          chunks={chunk.relatedChunks}
+          patterns={chunk.relatedPatterns}
+          headWords={chunk.headWords}
+          onOpenWord={onOpenWord}
+          onOpenChunk={onOpenChunk}
+          onOpenPattern={onOpenPattern}
+        />
+      </div>
       <div className="rounded-[16px] bg-[var(--amber-soft)] p-4">
         <p className="text-[13px] font-semibold uppercase tracking-wide text-[var(--amber)]">
           {chunk.chunkType === "社交套话" ? "常用说法" : "句型 Pattern"}
@@ -1146,13 +1425,16 @@ export function ChunkBody({
       </div>
       {!hideExamples && (
       <div className="rounded-[16px] bg-[var(--surface-alt)] p-4">
-        <p className="mb-1 text-[13px] font-semibold uppercase tracking-wide text-[var(--dim)]">例句</p>
+        <div className="mb-1 flex items-center justify-between">
+          <p className="text-[13px] font-semibold uppercase tracking-wide text-[var(--dim)]">例句</p>
+          <SentenceParseToggle />
+        </div>
         <div className="py-2">
-          <ExampleBlock en={chunk.example1En} zh={chunk.example1Zh} showZh />
+          <ExampleBlock en={chunk.example1En} zh={chunk.example1Zh} showZh parse={sentenceParse.enabled} />
         </div>
         {chunk.example2En && (
           <div className="hairline-t py-2">
-            <ExampleBlock en={chunk.example2En} zh={chunk.example2Zh} showZh />
+            <ExampleBlock en={chunk.example2En} zh={chunk.example2Zh} showZh parse={sentenceParse.enabled} />
           </div>
         )}
       </div>
@@ -1194,25 +1476,6 @@ export function ChunkBody({
       {!showAll && chunk.tipZh && (
         <p className="text-sm leading-relaxed text-[var(--dim)] @xl:col-span-2">{chunk.tipZh}</p>
       )}
-      {chunk.headWords.length > 0 && (
-        <div className="@xl:col-span-2 hairline-t pt-3">
-          <p className="mb-1.5 text-xs font-semibold tracking-wide text-[var(--dim)]">头词</p>
-          <span className="flex flex-wrap gap-1.5">
-            {chunk.headWords.map((h) => (
-              <button
-                key={h.id}
-                type="button"
-                disabled={!onOpenWord}
-                onClick={() => onOpenWord?.(h.id)}
-                aria-label={`查看头词 ${h.word}`}
-                className="headword min-h-11 rounded-full bg-[var(--fill)] px-3 py-1.5 text-sm font-medium disabled:cursor-default"
-              >
-                {h.word} <span className="text-xs text-[var(--dim)]">{h.cefr}</span>
-              </button>
-            ))}
-          </span>
-        </div>
-      )}
     </div>
   );
 }
@@ -1225,12 +1488,17 @@ export function PatternBody({
   pattern,
   hideExamples = false,
   onOpenWord,
+  onOpenChunk,
+  onOpenPattern,
 }: {
   pattern: SentencePattern;
   hideExamples?: boolean;
   onOpenWord?: (id: number) => void;
+  onOpenChunk?: (id: string) => void;
+  onOpenPattern?: (id: string) => void;
 }) {
   const collocations = parseCollocations(pattern.collocations);
+  const sentenceParse = useSentenceParse();
   return (
     <div className="grid gap-4 @xl:grid-cols-2 @xl:gap-5">
       <div className="@xl:col-span-2">
@@ -1242,6 +1510,16 @@ export function PatternBody({
         <p className="headword mt-1 text-sm italic leading-relaxed text-[var(--dim)]">
           {pattern.definitionEn}
         </p>
+      </div>
+      <div className="@xl:col-span-2">
+        <RelatedChips
+          chunks={pattern.relatedChunks}
+          patterns={pattern.relatedPatterns}
+          headWords={pattern.headWords}
+          onOpenWord={onOpenWord}
+          onOpenChunk={onOpenChunk}
+          onOpenPattern={onOpenPattern}
+        />
       </div>
       <div className="rounded-[16px] bg-[var(--amber-soft)] p-4">
         <p className="text-[13px] font-semibold uppercase tracking-wide text-[var(--amber)]">
@@ -1256,13 +1534,16 @@ export function PatternBody({
       </div>
       {!hideExamples && (
       <div className="rounded-[16px] bg-[var(--surface-alt)] p-4">
-        <p className="mb-1 text-[13px] font-semibold uppercase tracking-wide text-[var(--dim)]">例句</p>
+        <div className="mb-1 flex items-center justify-between">
+          <p className="text-[13px] font-semibold uppercase tracking-wide text-[var(--dim)]">例句</p>
+          <SentenceParseToggle />
+        </div>
         <div className="py-2">
-          <ExampleBlock en={pattern.example1En} zh={pattern.example1Zh} showZh />
+          <ExampleBlock en={pattern.example1En} zh={pattern.example1Zh} showZh parse={sentenceParse.enabled} />
         </div>
         {pattern.example2En && (
           <div className="hairline-t py-2">
-            <ExampleBlock en={pattern.example2En} zh={pattern.example2Zh} showZh />
+            <ExampleBlock en={pattern.example2En} zh={pattern.example2Zh} showZh parse={sentenceParse.enabled} />
           </div>
         )}
       </div>
@@ -1284,25 +1565,6 @@ export function PatternBody({
         <p className="text-sm leading-relaxed text-[var(--dim)] @xl:col-span-2">
           {pattern.tipZh}
         </p>
-      )}
-      {pattern.headWords.length > 0 && (
-        <div className="@xl:col-span-2 hairline-t pt-3">
-          <p className="mb-1.5 text-xs font-semibold tracking-wide text-[var(--dim)]">头词</p>
-          <span className="flex flex-wrap gap-1.5">
-            {pattern.headWords.map((h) => (
-              <button
-                key={h.id}
-                type="button"
-                disabled={!onOpenWord}
-                onClick={() => onOpenWord?.(h.id)}
-                aria-label={`查看头词 ${h.word}`}
-                className="headword min-h-11 rounded-full bg-[var(--fill)] px-3 py-1.5 text-sm font-medium disabled:cursor-default"
-              >
-                {h.word} <span className="text-xs text-[var(--dim)]">{h.cefr}</span>
-              </button>
-            ))}
-          </span>
-        </div>
       )}
     </div>
   );

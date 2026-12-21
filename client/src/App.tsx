@@ -14,12 +14,14 @@ import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { api } from "./api";
 import { ChunkDetail } from "./Chunks";
 import {
+BaseCourseWizard,
 CourseDetailView,
 CourseImportWizard,
 CourseShelf,
 CourseStudy,
 type CoursesSegment,
 } from "./Courses";
+import type { ImportMode } from "../../server/src/import-templates";
 import {
 DiagnosticEntry,
 KnowledgeArea,
@@ -41,10 +43,19 @@ import { PatternDetail } from "./Patterns";
 import { PhonemeCard } from "./PhonemeCard";
 import { PhonemeChart } from "./PhonemeChart";
 import { PracticeSession, type PracticeMode } from "./Practice";
+import { ReadingHome } from "./Reading";
+import {
+ReferenceSession,
+ReferenceView,
+type ReferenceKind,
+} from "./Reference";
+import { StageAssessment } from "./StageAssessment";
+import { ReviewCenter } from "./ReviewCenter";
 import { QuizSession, type QuizScope, type QuizType } from "./Quiz";
 import {
 ErrorState,
 Loading,
+NavHeader,
 ProgressBar,
 courseLoadEstimate,
 setPhonicsEnabled,
@@ -59,10 +70,21 @@ type Tab = "today" | "courses" | "library" | "me";
 // 五步只从课程队列（courseStudy）或本课到期日（dueDay）进入。
 type Route =
   | { name: "tab" }
-  | { name: "diagnostic" }
-  | { name: "phonemeChart" }
-  | { name: "modules"; kind: ModuleKind }
-  | { name: "moduleLesson"; id: string }
+  | { name: "diagnostic"; from?: "courses" | "today" }
+  | { name: "assessment"; milestone?: number; from?: "today" | "courses" | "me" }
+  | { name: "phonemeChart"; back?: { kind: "modules"; moduleKind: ModuleKind } | { kind: "reference"; referenceKind: ReferenceKind; from?: "knowledge" | "review" | "meReview" | "course"; courseId?: string; detailFrom?: "today" | "courses" | "me" | "knowledge" } }
+  | {
+      name: "reading";
+      from?: "today" | "courses" | "courseDetail";
+      articleId?: string;
+      courseId?: string;
+      detailFrom?: "today" | "courses" | "me" | "knowledge";
+    }
+  | { name: "reviewCenter"; focus?: "errors" | "week"; from?: "today" | "me" }
+  | { name: "modules"; kind: ModuleKind; courseId?: string; detailFrom?: "today" | "courses" | "me" | "knowledge" }
+  | { name: "reference"; kind: ReferenceKind; anchor?: string; from?: "knowledge" | "review" | "meReview" | "course"; courseId?: string; detailFrom?: "today" | "courses" | "me" | "knowledge" }
+  | { name: "referencePractice"; kind: ReferenceKind | "confusable"; nonce: number; from?: "knowledge" | "review" | "meReview" | "course"; courseId?: string; detailFrom?: "today" | "courses" | "me" | "knowledge"; anchor?: string }
+  | { name: "moduleLesson"; id: string; fromReference?: ReferenceKind; referenceFrom?: "knowledge" | "review" | "meReview" | "course"; courseId?: string; detailFrom?: "today" | "courses" | "me" | "knowledge" }
   | { name: "quiz"; type: QuizType; nonce: number; scope?: QuizScope; from?: "today" | "courses" }
   | {
       name: "practice";
@@ -71,15 +93,18 @@ type Route =
       scope?: QuizScope;
       from: "courses" | "today" | "course";
       courseId?: string;
+      detailFrom?: "today" | "courses" | "me" | "knowledge";
     }
-  | { name: "dueDay"; date: string; courseId?: string; nonce: number }
-  | { name: "courseDetail"; id: string; from?: "today" | "courses" | "me" }
-  | { name: "courseImport" }
+  | { name: "dueDay"; date: string; courseId?: string; nonce: number; from?: "today" | "courses" }
+  | { name: "courseDetail"; id: string; from?: "today" | "courses" | "me" | "knowledge" }
+  | { name: "courseImport"; appendTo?: { courseId: string; name: string }; mode?: ImportMode; from?: "today" | "courses"; detailFrom?: "today" | "courses" | "me" | "knowledge" }
+  | { name: "baseCourse"; from?: "today" | "courses" }
   | {
       name: "courseStudy";
       id: string;
       nonce: number;
       from?: "today" | "courses" | "courseDetail";
+      detailFrom?: "today" | "courses" | "me" | "knowledge";
     }
   | { name: "word"; id: number }
   | { name: "chunk"; id: string }
@@ -115,6 +140,9 @@ function Today({
   onOpenCourse,
   onStartDueDay,
   onOpenPracticeArea,
+  onOpenReviewCenter,
+  onOpenArticle,
+  onOpenAssessment,
 }: {
   home: Home;
   onOpenItem: (kind: "word" | "chunk" | "pattern", id: string) => void;
@@ -124,6 +152,9 @@ function Today({
   onOpenCourse: (courseId: string) => void;
   onStartDueDay: (date: string, courseId: string) => void;
   onOpenPracticeArea: () => void;
+  onOpenReviewCenter: (focus: "errors" | "week") => void;
+  onOpenArticle: (articleId: string) => void;
+  onOpenAssessment: (milestone?: number) => void;
 }) {
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
   const [switchOpen, setSwitchOpen] = useState(false);
@@ -151,6 +182,10 @@ function Today({
       }),
     enabled: Boolean(currentCourseId),
   });
+  const loop = useQuery({
+    queryKey: ["today-loop", today],
+    queryFn: () => api.getTodayLoop({ localDate: today }),
+  });
   // 切换课程后日历展开项随之重置，数字/队列/日历全部换成本课口径。
   useEffect(() => {
     setSelectedDay(null);
@@ -172,8 +207,31 @@ function Today({
       queryClient.invalidateQueries({ queryKey: ["course-detail"] });
     },
   });
+  // 其他在学本身已超预算、调低本课对不齐时的一键对齐：把其他
+  // 在学课移出在学（只改 active 标记，课程与进度全保留，可再加入）。
+  const alignByDeactivating = useMutation({
+    mutationFn: async (courseIds: string[]) => {
+      for (const courseId of courseIds) {
+        await api.updateCourse({ courseId, active: false });
+      }
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["courses"] });
+      queryClient.invalidateQueries({ queryKey: ["course-today"] });
+      queryClient.invalidateQueries({ queryKey: ["course-detail"] });
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+    },
+  });
 
+  const restoreLoad = useMutation({
+    mutationFn: () => api.updateSettings({ loadOverrideDate: today }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["course-today"] });
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+    },
+  });
   const todayNew = courseToday.data?.todayNew ?? 0;
+  const loadPlan = courseToday.data?.loadPlan;
   const due = courseToday.data?.due ?? currentCourse?.due ?? 0;
   const todayLearned = courseToday.data?.todayLearned ?? 0;
   // 负荷课程口径：本课今日新词 + 其他在学课每日量 + 本课到期，
@@ -184,7 +242,13 @@ function Today({
     due,
     courses: coursesQuery.data?.courses ?? [],
   });
-  const taskTotal = todayNew + due;
+  const taskTotal = courseToday.data?.taskTotal ?? todayNew + due;
+  const queueTotal = courseToday.data?.queueTotal ?? taskTotal;
+  const queueDue = courseToday.data?.queueDue ?? due;
+  const dueBatches = courseToday.data?.dueBatches ?? 1;
+  const emptyReason = courseToday.data?.emptyReason ?? null;
+  const activeCourseCount = courseToday.data?.activeCourseCount ?? 1;
+  const otherActiveDaily = courseToday.data?.otherActiveDaily ?? 0;
   const courseFinished =
     currentCourse !== undefined &&
     currentCourse.remaining <= 0 &&
@@ -234,7 +298,7 @@ function Today({
                 onClick={onImportCourse}
                 className="min-h-12 rounded-[14px] bg-[var(--fill)] px-5 py-3 font-semibold"
               >
-                导入课程
+                从底座组课
               </button>
             </div>
           </section>
@@ -242,7 +306,7 @@ function Today({
           <>
             {/* 1 当前课程卡 */}
             <section
-              className="mt-4 rounded-[20px] bg-[var(--surface)] p-5"
+              className="mt-3 rounded-[20px] bg-[var(--surface)] p-4"
               aria-label="当前课程"
             >
               <div className="flex items-center gap-3">
@@ -276,7 +340,7 @@ function Today({
                     title="切换当前课程"
                     value={currentCourse.id}
                     options={(coursesQuery.data?.courses ?? [])
-                      .filter((c) => !c.archived)
+                      .filter((c) => !c.archived && c.courseRole === "course")
                       .map((c) => ({
                         value: c.id,
                         label: c.name,
@@ -297,7 +361,7 @@ function Today({
               </div>
               <p className="mt-2 flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
                 <span>
-                  已学{" "}
+                  本课已学{" "}
                   <span className="font-bold tabular-nums">
                     {currentCourse.learned.toLocaleString()}/
                     {currentCourse.total.toLocaleString()}
@@ -314,16 +378,21 @@ function Today({
                   )}
                 </span>
               </p>
+              <p className="mt-1 text-[13px] text-[var(--dim)]">
+                全局已学单词 {home.learnedWords.toLocaleString()} · 全局主动{" "}
+                <span className="font-semibold text-[var(--accent)]">{home.activeWords.toLocaleString()}</span>
+                （造句/复述/跟读用过才算）
+              </p>
             </section>
 
             {/* 2 今日任务一行 + 3 开始学习 */}
             <section
-              className="mt-3 rounded-[20px] bg-[var(--surface)] p-5"
+              className="mt-2.5 rounded-[20px] bg-[var(--surface)] p-4"
               aria-label="今日任务"
             >
               <p
                 className="whitespace-nowrap text-center text-[15px] sm:text-[17px]"
-                aria-label={`今日任务：新词 ${todayNew}，到期复习 ${due}，今日已学 ${todayLearned}，约 ${load.estimatedMinutes} 分钟`}
+                aria-label={`今日任务：新词 ${todayNew}，到期复习 ${due}${dueBatches > 1 ? `，本组 ${queueDue}，分 ${dueBatches} 组` : ""}，今日已学 ${todayLearned}，约 ${load.estimatedMinutes} 分钟${activeCourseCount > 1 ? `。今日行只算本课，其他在学 ${activeCourseCount - 1} 门每日共 ${otherActiveDaily} 条计入负荷` : ""}`}
               >
                 新词{" "}
                 <span className="font-bold tabular-nums">{todayNew}</span>
@@ -337,15 +406,121 @@ function Today({
                   约 {load.estimatedMinutes} 分
                 </span>
               </p>
+              {dueBatches > 1 && (
+                <p className="mt-0.5 text-center text-[13px] text-[var(--dim)]">
+                  到期 {due} 条 · 本组 {queueDue} 条，分 {dueBatches} 组
+                </p>
+              )}
+              {activeCourseCount > 1 && (
+                <p className="mt-0.5 text-center text-[13px] text-[var(--dim)]">
+                  今日行只算本课；其他在学 {activeCourseCount - 1} 门每日共 {otherActiveDaily} 条，计入负荷
+                </p>
+              )}
+              {/* 闭环一行：错误重做 · 推荐短文 · 周复盘，直达返回回今日 */}
+              <div
+                className="mt-1 flex items-center justify-center"
+                role="group"
+                aria-label="今日闭环入口"
+              >
+                <button
+                  type="button"
+                  onClick={() => onOpenReviewCenter("errors")}
+                  aria-label={`错误重做 ${loop.data?.errorRedoCount ?? 0} 条`}
+                  className="min-h-11 flex-[0.85] whitespace-nowrap px-1 text-[12px] font-semibold text-[var(--danger)] sm:text-sm"
+                >
+                  错误重做{" "}
+                  <span className="tabular-nums">
+                    {loop.isPending ? "…" : (loop.data?.errorRedoCount ?? 0)}
+                  </span>
+                </button>
+                <span className="text-[var(--tertiary)]" aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  disabled={!loop.data?.article}
+                  onClick={() =>
+                    loop.data?.article && onOpenArticle(loop.data.article.id)
+                  }
+                  aria-label={
+                    loop.data?.article
+                      ? `推荐短文 ${loop.data.article.titleZh}，${loop.data.article.level}，已认识 ${loop.data.article.knownPct}%${loop.data.article.knownPct < 70 ? "，覆盖率不足七成，入门起步" : ""}`
+                      : "推荐短文"
+                  }
+                  className="min-h-11 min-w-0 flex-[2.1] overflow-hidden text-ellipsis whitespace-nowrap px-1 text-center text-[12px] font-semibold text-[var(--accent)] disabled:opacity-50 sm:text-sm"
+                >
+                  {loop.data?.article && loop.data.article.knownPct < 70
+                    ? `《${loop.data.article.titleZh}》·入门起步`
+                    : `短文${loop.data?.article ? `《${loop.data.article.titleZh}》` : ""}`}
+                </button>
+                <span className="text-[var(--tertiary)]" aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => onOpenReviewCenter("week")}
+                  aria-label={`周复盘，本周${loop.data?.weekLight === "green" ? "绿灯" : loop.data?.weekLight === "yellow" ? "黄灯" : loop.data?.weekLight === "red" ? "红灯" : "暂无判定"}，${loop.data?.weekSuggestion ?? ""}`}
+                  className="flex min-h-11 flex-1 items-center justify-center gap-1.5 whitespace-nowrap px-1 text-[13px] font-semibold text-[var(--dim)] sm:text-sm"
+                >
+                  <span
+                    className={`h-2.5 w-2.5 shrink-0 rounded-full ${loop.data?.weekLight === "green" ? "bg-[#34c759]" : loop.data?.weekLight === "yellow" ? "bg-[#ffcc00]" : loop.data?.weekLight === "red" ? "bg-[#ff3b30]" : "bg-[var(--fill-strong)]"}`}
+                    aria-hidden="true"
+                  />
+                  周复盘
+                  {loop.data?.weekLight === "green"
+                    ? " · 绿"
+                    : loop.data?.weekLight === "yellow"
+                      ? " · 黄"
+                      : loop.data?.weekLight === "red"
+                        ? " · 红"
+                        : ""}
+                </button>
+              </div>
+              {loadPlan?.reduced && (
+                <p className="mt-1 text-center text-sm text-[var(--amber)]" role="status">
+                  {loadPlan.reason}
+                  <button
+                    type="button"
+                    disabled={restoreLoad.isPending}
+                    onClick={() => restoreLoad.mutate()}
+                    aria-label={`恢复今日原量，新词 ${loadPlan.baseNew} 条`}
+                    className="ml-1.5 min-h-11 font-semibold underline underline-offset-4 disabled:opacity-50"
+                  >
+                    恢复原量 {loadPlan.baseNew}
+                  </button>
+                </p>
+              )}
+              {restoreLoad.error && (
+                <p className="mt-1 text-center text-sm text-[var(--danger)]">
+                  恢复失败：{restoreLoad.error.message}
+                </p>
+              )}
+              {loop.data?.dueMilestone && (
+                <button
+                  type="button"
+                  onClick={() => onOpenAssessment(loop.data?.dueMilestone ?? undefined)}
+                  aria-label={`阶段评估：已有效学习 ${loop.data.activeDays} 天，做 ${loop.data.dueMilestone} 天评估`}
+                  className="mt-1 flex min-h-11 w-full items-center justify-center gap-1 text-sm font-semibold text-[var(--accent)]"
+                >
+                  阶段评估 · 已有效学习 {loop.data.activeDays} 天，做 {loop.data.dueMilestone} 天评估 ›
+                </button>
+              )}
               {load.overloaded && (
-                <p
-                  className="mt-1.5 text-center text-sm text-[var(--amber)]"
+                <div
+                  className="mt-1.5 text-center text-sm leading-relaxed text-[var(--amber)]"
                   role="status"
                 >
-                  含其他在学约 {load.estimatedMinutes} 分，超过每日{" "}
-                  {home.settings.dailyMinutes} 分钟
+                  <p>
+                    负荷约 {load.estimatedMinutes} 分，超过每日{" "}
+                    {home.settings.dailyMinutes} 分钟：
+                    {load.breakdown
+                      .map(
+                        (b) =>
+                          `${b.isCurrent ? "本课" : ""}「${b.name}」${b.daily} 条约 ${b.minutes} 分`,
+                      )
+                      .join(" · ")}
+                    {due > 0
+                      ? ` · 到期复习 ${due} 条约 ${load.reviewMinutes} 分`
+                      : ""}
+                  </p>
                   {load.alignable &&
-                    load.suggestedCurrentDaily < currentCourse.dailyAmount ? (
+                  load.suggestedCurrentDaily < currentCourse.dailyAmount ? (
                     <button
                       type="button"
                       disabled={alignDaily.isPending}
@@ -356,50 +531,79 @@ function Today({
                         })
                       }
                       aria-label={`一键对齐本课每日量到 ${load.suggestedCurrentDaily} 条`}
-                      className="ml-1.5 min-h-11 font-semibold underline underline-offset-4 disabled:opacity-50"
+                      className="min-h-11 font-semibold underline underline-offset-4 disabled:opacity-50"
                     >
                       一键对齐到每日 {load.suggestedCurrentDaily} 条
                     </button>
+                  ) : load.otherActiveCount > 0 ? (
+                    <button
+                      type="button"
+                      disabled={alignByDeactivating.isPending}
+                      onClick={() =>
+                        alignByDeactivating.mutate(
+                          load.breakdown
+                            .filter((b) => !b.isCurrent)
+                            .map((b) => b.id),
+                        )
+                      }
+                      aria-label="一键对齐：移出其他在学课程，进度保留"
+                      className="min-h-11 font-semibold underline underline-offset-4 disabled:opacity-50"
+                    >
+                      一键对齐：移出其他在学（进度保留）
+                    </button>
                   ) : (
-                    <span>，需调低其他在学每日量或移出在学</span>
+                    <p>到期复习本身已超预算，先复习到期再推新词。</p>
                   )}
-                </p>
+                </div>
               )}
-              {alignDaily.error && (
+              {(alignDaily.error || alignByDeactivating.error) && (
                 <p className="mt-1 text-center text-sm text-[var(--danger)]">
-                  对齐失败：{alignDaily.error.message}
+                  对齐失败：
+                  {(alignDaily.error ?? alignByDeactivating.error)?.message}
                 </p>
               )}
-              <button
-                type="button"
-                onClick={() =>
-                  courseFinished
-                    ? onOpenCourses()
-                    : onStartCourse(currentCourse.id)
-                }
-                aria-label={
-                  courseFinished
-                    ? "本课已学完，选下一门课程"
-                    : `开始学习当前课程，新词 ${todayNew} 条加到期复习 ${due} 条`
-                }
-                className="mt-3 flex min-h-14 w-full items-center justify-center gap-2 rounded-[16px] bg-[var(--accent)] py-3.5 text-[17px] font-semibold text-[var(--on-accent)]"
-              >
-                <Play size={18} />
-                {courseFinished
-                  ? "本课已学完 · 选下一门"
-                  : taskTotal > 0
-                    ? "开始学习"
-                    : "继续学习"}
-              </button>
+              {taskTotal === 0 && !courseFinished ? (
+                <div className="mt-3 rounded-[16px] bg-[var(--fill)] px-4 py-3.5 text-center" role="status">
+                  <p className="font-semibold">{emptyReason ?? "今日没有待学任务"}</p>
+                  <button
+                    type="button"
+                    onClick={onOpenCourses}
+                    aria-label="今日无任务，去全部课程"
+                    className="mt-1 min-h-11 font-semibold text-[var(--accent)] underline underline-offset-4"
+                  >
+                    去全部课程 ›
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() =>
+                    courseFinished
+                      ? onOpenCourses()
+                      : onStartCourse(currentCourse.id)
+                  }
+                  aria-label={
+                    courseFinished
+                      ? "本课已学完，选下一门课程"
+                      : `开始学习当前课程，本组 ${queueTotal} 条（新词 ${todayNew} 条加到期复习本组 ${queueDue} 条${dueBatches > 1 ? `，到期共 ${due} 条分 ${dueBatches} 组` : ""}）`
+                  }
+                  className="mt-3 flex min-h-14 w-full items-center justify-center gap-2 rounded-[16px] bg-[var(--accent)] py-3.5 text-[17px] font-semibold text-[var(--on-accent)]"
+                >
+                  <Play size={18} />
+                  {courseFinished
+                    ? "本课已学完 · 选下一门"
+                    : `开始学习 · 本组 ${queueTotal} 条`}
+                </button>
+              )}
               <div className="mt-1 flex items-center justify-center">
                 {due > 0 && (
                   <button
                     type="button"
                     onClick={() => onStartDueDay(today, currentCourse.id)}
-                    aria-label={`只复习本课到期 ${due} 条`}
+                    aria-label={`只复习本课到期，本组 ${queueDue} 条${dueBatches > 1 ? `，共 ${due} 条分 ${dueBatches} 组` : ""}`}
                     className="min-h-11 flex-1 px-2 text-sm font-semibold text-[var(--danger)]"
                   >
-                    复习到期 {due}
+                    复习到期 {dueBatches > 1 ? `本组 ${queueDue}/${due}` : due}
                   </button>
                 )}
                 <button
@@ -423,7 +627,7 @@ function Today({
 
             {/* 4 本课复习日历 */}
             <section
-              className="mt-3 rounded-[20px] bg-[var(--surface)] p-5"
+              className="mt-2.5 rounded-[20px] bg-[var(--surface)] p-4"
               aria-label="复习日历"
             >
               <p className="mb-2 text-sm font-semibold">
@@ -503,7 +707,7 @@ function useIsTablet(): boolean {
 
 export function App() {
   const [tab, setTab] = useState<Tab>("today");
-  const [libraryPreset, setLibraryPreset] = useState<{
+  const [libraryPreset] = useState<{
     kind: "word" | "chunk" | "pattern";
     book: string;
     nonce: number;
@@ -570,6 +774,18 @@ export function App() {
         window.scrollTo(0, coursesScrollRef.current),
       ),
     );
+  };
+  // 按课名打开技能课：已删课程默认不复活，缺失时去课程货架走显式
+  // 「重建技能课」入口（知识互链用）。
+  const openCourseByName = async (name: string) => {
+    const found = courses.data?.courses.find(
+      (c) => c.name === name && !c.archived,
+    );
+    if (found) {
+      setRoute({ name: "courseDetail", id: found.id, from: "knowledge" });
+      return;
+    }
+    returnToCourses("shelf");
   };
   const backToToday = () => goTab("today");
   const exitSession = backToToday;
@@ -688,7 +904,9 @@ export function App() {
   if (route.name === "diagnostic") {
     sessionContent = (
       <Diagnostic
-        onExit={() => returnToCourses("shelf")}
+        onExit={() =>
+          route.from === "today" ? goTab("today") : returnToCourses("shelf")
+        }
         onStartLearning={() =>
           setRoute({
             name: "courseStudy",
@@ -698,7 +916,27 @@ export function App() {
           })
         }
         onStartCourse={(id) =>
-          setRoute({ name: "courseStudy", id, nonce: Date.now() })
+          setRoute({
+            name: "courseStudy",
+            id,
+            nonce: Date.now(),
+            from: route.from === "today" ? "today" : "courses",
+          })
+        }
+      />
+    );
+  } else if (route.name === "assessment") {
+    const assessmentFrom = route.from;
+    sessionContent = (
+      <StageAssessment
+        milestone={route.milestone}
+        onBack={() =>
+          assessmentFrom === "courses"
+            ? returnToCourses("shelf")
+            : goTab(assessmentFrom === "me" ? "me" : "today")
+        }
+        onOpenCourse={(id) =>
+          setRoute({ name: "courseDetail", id, from: assessmentFrom === "me" ? "me" : "today" })
         }
       />
     );
@@ -734,7 +972,7 @@ export function App() {
         paused={detail !== null}
         onExit={() => {
           if (practiceRoute.from === "course" && practiceRoute.courseId) {
-            setRoute({ name: "courseDetail", id: practiceRoute.courseId });
+            setRoute({ name: "courseDetail", id: practiceRoute.courseId, from: practiceRoute.detailFrom });
           } else if (practiceRoute.from === "today") {
             goTab("today");
           } else {
@@ -753,13 +991,17 @@ export function App() {
         date={dueDate}
         courseId={dueCourseId}
         paused={detail !== null}
-        onExit={exitSession}
+        exitLabel={route.from === "courses" ? "返回课程" : "返回今日"}
+        onExit={() =>
+          route.from === "courses" ? returnToCourses("shelf") : goTab("today")
+        }
         onAgain={() =>
           setRoute({
             name: "dueDay",
             date: dueDate,
             courseId: dueCourseId,
             nonce: Date.now(),
+            from: route.from,
           })
         }
         onOpenWord={(id) => openWord(id)}
@@ -768,14 +1010,208 @@ export function App() {
       />
     );
   } else if (route.name === "phonemeChart") {
-    sessionContent = <PhonemeChart onBack={() => returnToCourses("knowledge")} />;
+    const chartBack = route.back;
+    sessionContent = (
+      <PhonemeChart
+        backLabel={
+          chartBack?.kind === "modules"
+            ? "返回拼读专栏"
+            : chartBack?.from === "course"
+              ? "返回拼读法"
+              : "返回拼读法"
+        }
+        onBack={() =>
+          chartBack?.kind === "modules"
+            ? setRoute({ name: "modules", kind: chartBack.moduleKind })
+            : setRoute({
+                name: "reference",
+                kind: chartBack?.referenceKind ?? "phonics",
+                from: chartBack?.from ?? "knowledge",
+                courseId: chartBack?.courseId,
+                detailFrom: chartBack?.detailFrom,
+              })
+        }
+      />
+    );
+  } else if (route.name === "reading") {
+    const readingFrom = route.from;
+    const readingCourseId = route.courseId;
+    const readingDetailFrom = route.detailFrom;
+    sessionContent = (
+      <ReadingHome
+        initialArticleId={route.articleId}
+        backLabel={
+          readingFrom === "today"
+            ? "返回今日"
+            : readingFrom === "courseDetail"
+              ? "返回阅读课"
+              : "返回课程"
+        }
+        onBack={() =>
+          readingFrom === "today"
+            ? goTab("today")
+            : readingFrom === "courseDetail" && readingCourseId
+              ? setRoute({
+                  name: "courseDetail",
+                  id: readingCourseId,
+                  from: readingDetailFrom,
+                })
+              : returnToCourses(coursesSegment)
+        }
+        onOpenWord={(id) => openWord(id)}
+      />
+    );
+  } else if (route.name === "reviewCenter") {
+    sessionContent = (
+      <div className="mx-auto w-full max-w-[760px] px-4 pb-16 sm:px-6 lg:px-8">
+        <NavHeader
+          title="错误日志与周复盘"
+          backLabel={route.from === "me" ? "返回我的" : "返回今日"}
+          onBack={() => goTab(route.from === "me" ? "me" : "today")}
+        />
+        <ReviewCenter
+          focus={route.focus}
+          onOpenAnchor={(anchor) => {
+            setRoute({
+              name: "reference",
+              kind: anchor.kind,
+              anchor: anchor.anchor,
+              from: "review",
+            });
+          }}
+          onOpenItem={(kind, id) => {
+            if (kind === "word") openWord(Number(id));
+            else if (kind === "chunk") openChunk(id);
+            else if (kind === "pattern") openPattern(id);
+          }}
+        />
+      </div>
+    );
   } else if (route.name === "modules") {
     sessionContent = (
       <ModulesHome
         key={route.kind}
-        initialKind={route.kind}
-        onBack={() => returnToCourses("knowledge")}
+        kind={route.kind}
+        backLabel={route.courseId ? "返回课程详情" : "返回知识"}
+        onBack={() =>
+          route.courseId
+            ? setRoute({
+                name: "courseDetail",
+                id: route.courseId,
+                from: route.detailFrom,
+              })
+            : returnToCourses("knowledge")
+        }
         onOpenLesson={(id) => openModule(id)}
+        onOpenPhonemeChart={() =>
+          setRoute({
+            name: "phonemeChart",
+            back: { kind: "modules", moduleKind: route.kind },
+          })
+        }
+        onOpenSkillCourse={(name) => void openCourseByName(name)}
+      />
+    );
+  } else if (route.name === "reference") {
+    const referenceKind = route.kind;
+    const referenceFrom = route.from;
+    const referenceCourseId = route.courseId;
+    const referenceDetailFrom = route.detailFrom;
+    sessionContent = (
+      <div className="pt-safe">
+        <ReferenceView
+          key={referenceKind}
+          kind={referenceKind}
+          anchor={route.anchor}
+          backLabel={
+            referenceFrom === "course"
+              ? "返回课程详情"
+              : referenceFrom === "review"
+                ? "返回错误日志"
+                : referenceFrom === "meReview"
+                  ? "返回我的"
+                  : "返回知识"
+          }
+          onBack={() =>
+            referenceFrom === "course" && referenceCourseId
+              ? setRoute({
+                  name: "courseDetail",
+                  id: referenceCourseId,
+                  from: referenceDetailFrom,
+                })
+              : referenceFrom === "review"
+                ? setRoute({ name: "reviewCenter", focus: "errors" })
+                : referenceFrom === "meReview"
+                  ? goTab("me")
+                  : returnToCourses("knowledge")
+          }
+          onOpenCourseByName={(name) => void openCourseByName(name)}
+          onStartPractice={(kind) =>
+            setRoute({
+              name: "referencePractice",
+              kind,
+              nonce: Date.now(),
+              from: referenceFrom,
+              courseId: referenceCourseId,
+              detailFrom: referenceDetailFrom,
+              anchor: route.anchor,
+            })
+          }
+          onOpenModuleLesson={(_moduleKind, lessonId) =>
+            setRoute({
+              name: "moduleLesson",
+              id: lessonId,
+              fromReference: referenceKind,
+              referenceFrom,
+              courseId: referenceCourseId,
+              detailFrom: referenceDetailFrom,
+            })
+          }
+          onOpenPhonemeChart={() =>
+            setRoute({
+              name: "phonemeChart",
+              back: {
+                kind: "reference",
+                referenceKind,
+                from: referenceFrom,
+                courseId: referenceCourseId,
+                detailFrom: referenceDetailFrom,
+              },
+            })
+          }
+        />
+      </div>
+    );
+  } else if (route.name === "referencePractice") {
+    const practiceKind = route.kind;
+    sessionContent = (
+      <ReferenceSession
+        key={route.nonce}
+        kind={practiceKind}
+        nonce={route.nonce}
+        paused={detail !== null}
+        onExit={() =>
+          setRoute({
+            name: "reference",
+            kind: practiceKind === "confusable" ? "wordform" : practiceKind,
+            anchor:
+              practiceKind === "confusable" ? "confusable" : route.anchor,
+            from: route.from ?? "knowledge",
+            courseId: route.courseId,
+            detailFrom: route.detailFrom,
+          })
+        }
+        onAgain={() =>
+          setRoute({
+            name: "referencePractice",
+            kind: practiceKind,
+            nonce: Date.now(),
+            from: route.from,
+            courseId: route.courseId,
+            detailFrom: route.detailFrom,
+            anchor: route.anchor,
+          })
+        }
       />
     );
   } else if (route.name === "courseDetail") {
@@ -786,14 +1222,25 @@ export function App() {
         <CourseDetailView
           key={courseId}
           courseId={courseId}
+          backLabel={
+            detailFrom === "today"
+              ? "返回今日"
+              : detailFrom === "me"
+                ? "返回我的"
+                : detailFrom === "knowledge"
+                  ? "返回知识"
+                  : "返回课程"
+          }
           onBack={() =>
-            goTab(
-              detailFrom === "today"
-                ? "today"
-                : detailFrom === "me"
-                  ? "me"
-                  : "courses",
-            )
+            detailFrom === "knowledge"
+              ? returnToCourses("knowledge")
+              : goTab(
+                  detailFrom === "today"
+                    ? "today"
+                    : detailFrom === "me"
+                      ? "me"
+                      : "courses",
+                )
           }
           onStart={(id) =>
             setRoute({
@@ -801,6 +1248,7 @@ export function App() {
               id,
               nonce: Date.now(),
               from: "courseDetail",
+              detailFrom,
             })
           }
           onOpenWord={(id) => openWord(id)}
@@ -819,6 +1267,35 @@ export function App() {
               scope,
               from: "course",
               courseId,
+              detailFrom,
+            })
+          }
+          onOpenReading={(articleId) =>
+            setRoute({
+              name: "reading",
+              from: "courseDetail",
+              articleId,
+              courseId,
+              detailFrom,
+            })
+          }
+          onOpenReference={(kind) =>
+            setRoute({
+              name: "reference",
+              kind,
+              from: "course",
+              courseId,
+              detailFrom,
+            })
+          }
+          onOpenModules={(kind) =>
+            setRoute({ name: "modules", kind, courseId, detailFrom })
+          }
+          onImportAppend={(courseId, name) =>
+            setRoute({
+              name: "courseImport",
+              appendTo: { courseId, name },
+              detailFrom,
             })
           }
         />
@@ -828,9 +1305,77 @@ export function App() {
     sessionContent = (
       <div className="pt-safe">
         <CourseImportWizard
-          onBack={() => goTab("courses")}
-          onDone={(id) => setRoute({ name: "courseDetail", id })}
-          onStart={(id) => setRoute({ name: "courseStudy", id, nonce: Date.now() })}
+          appendTo={route.appendTo}
+          initialMode={route.mode ?? "material"}
+          backLabel={
+            route.appendTo
+              ? "返回课程详情"
+              : route.from === "today"
+                ? "返回今日"
+                : "返回课程"
+          }
+          onBack={() =>
+            route.appendTo
+              ? setRoute({
+                  name: "courseDetail",
+                  id: route.appendTo.courseId,
+                  from: route.detailFrom,
+                })
+              : route.from === "today"
+                ? goTab("today")
+                : returnToCourses("shelf")
+          }
+          onDone={(id) =>
+            setRoute({
+              name: "courseDetail",
+              id,
+              from: route.appendTo
+                ? route.detailFrom
+                : route.from === "today"
+                  ? "today"
+                  : "courses",
+            })
+          }
+          onStart={(id) =>
+            setRoute({
+              name: "courseStudy",
+              id,
+              nonce: Date.now(),
+              from: "courseDetail",
+              detailFrom: route.appendTo
+                ? route.detailFrom
+                : route.from === "today"
+                  ? "today"
+                  : "courses",
+            })
+          }
+        />
+      </div>
+    );
+  } else if (route.name === "baseCourse") {
+    sessionContent = (
+      <div className="pt-safe">
+        <BaseCourseWizard
+          backLabel={route.from === "today" ? "返回今日" : "返回课程"}
+          onBack={() =>
+            route.from === "today" ? goTab("today") : returnToCourses("shelf")
+          }
+          onDone={(id) =>
+            setRoute({
+              name: "courseDetail",
+              id,
+              from: route.from === "today" ? "today" : "courses",
+            })
+          }
+          onStart={(id) =>
+            setRoute({
+              name: "courseStudy",
+              id,
+              nonce: Date.now(),
+              from: "courseDetail",
+              detailFrom: route.from === "today" ? "today" : "courses",
+            })
+          }
         />
       </div>
     );
@@ -843,12 +1388,19 @@ export function App() {
         courseId={courseId}
         nonce={route.nonce}
         paused={detail !== null}
+        exitLabel={
+          studyFrom === "today"
+            ? "返回今日"
+            : studyFrom === "courses"
+              ? "返回课程"
+              : "返回课程详情"
+        }
         onExit={() =>
           studyFrom === "today"
             ? goTab("today")
             : studyFrom === "courses"
-              ? goTab("courses")
-              : setRoute({ name: "courseDetail", id: courseId })
+              ? returnToCourses("shelf")
+              : setRoute({ name: "courseDetail", id: courseId, from: route.detailFrom })
         }
         onAgain={() =>
           setRoute({
@@ -856,6 +1408,7 @@ export function App() {
             id: courseId,
             nonce: Date.now(),
             from: studyFrom,
+            detailFrom: route.detailFrom,
           })
         }
         onOpenWord={(id) => openWord(id)}
@@ -865,17 +1418,35 @@ export function App() {
     );
   } else if (route.name === "moduleLesson") {
     const moduleId = route.id;
+    const fromReference = route.fromReference;
     sessionContent = (
       <ModuleLessonView
         key={moduleId}
         moduleId={moduleId}
         onBack={() =>
+          fromReference
+            ? setRoute({
+                name: "reference",
+                kind: fromReference,
+                from: route.referenceFrom ?? "knowledge",
+                courseId: route.courseId,
+                detailFrom: route.detailFrom,
+              })
+            : setRoute({
+                name: "modules",
+                kind: moduleId.startsWith("grammar") ? "grammar" : "phonics",
+              })
+        }
+        onOpenLesson={(id) =>
           setRoute({
-            name: "modules",
-            kind: moduleId.startsWith("grammar") ? "grammar" : "phonics",
+            name: "moduleLesson",
+            id,
+            fromReference,
+            referenceFrom: route.referenceFrom,
+            courseId: route.courseId,
+            detailFrom: route.detailFrom,
           })
         }
-        onOpenLesson={(id) => setRoute({ name: "moduleLesson", id })}
         onOpenWord={(id) => openWord(id)}
         onOpenPattern={(id) => openPattern(id)}
       />
@@ -899,6 +1470,7 @@ export function App() {
         onBack={backFromDetail}
         onOpenChunk={(id) => openChunk(id, detail.fromLibrary)}
         onOpenWord={(id) => openWord(id, detail.fromLibrary)}
+        onOpenPattern={(id) => openPattern(id, detail.fromLibrary)}
       />
     ) : detail.kind === "module" ? (
       <ModuleLessonView
@@ -915,6 +1487,8 @@ export function App() {
         patternId={detail.id}
         onBack={backFromDetail}
         onOpenWord={(id) => openWord(id, detail.fromLibrary)}
+        onOpenChunk={(id) => openChunk(id, detail.fromLibrary)}
+        onOpenPattern={(id) => openPattern(id, detail.fromLibrary)}
       />
     )
   ) : null;
@@ -942,7 +1516,7 @@ export function App() {
           else openPattern(id);
         }}
         onOpenCourses={() => goTab("courses")}
-        onImportCourse={() => setRoute({ name: "courseImport" })}
+        onImportCourse={() => setRoute({ name: "baseCourse", from: "today" })}
         onStartCourse={(id) =>
           setRoute({
             name: "courseStudy",
@@ -955,7 +1529,7 @@ export function App() {
           setRoute({ name: "courseDetail", id, from: "today" })
         }
         onStartDueDay={(date, courseId) =>
-          setRoute({ name: "dueDay", date, courseId, nonce: Date.now() })
+          setRoute({ name: "dueDay", date, courseId, nonce: Date.now(), from: "today" })
         }
         onOpenPracticeArea={() => {
           setPracticeScope(null);
@@ -964,6 +1538,13 @@ export function App() {
           goTab("courses");
           setPracticeOrigin("today");
         }}
+        onOpenReviewCenter={(focus) => setRoute({ name: "reviewCenter", focus, from: "today" })}
+        onOpenArticle={(articleId) =>
+          setRoute({ name: "reading", from: "today", articleId })
+        }
+        onOpenAssessment={(milestone) =>
+          setRoute({ name: "assessment", milestone, from: "today" })
+        }
       />
     );
   } else if (tab === "library") {
@@ -1017,13 +1598,9 @@ export function App() {
         }
         knowledgeArea={
           <KnowledgeArea
-            onOpenModules={(kind) => {
+            onOpenReference={(kind) => {
               captureCoursesScroll();
-              setRoute({ name: "modules", kind });
-            }}
-            onOpenPhonemeChart={() => {
-              captureCoursesScroll();
-              setRoute({ name: "phonemeChart" });
+              setRoute({ name: "reference", kind, from: "knowledge" });
             }}
           />
         }
@@ -1032,7 +1609,11 @@ export function App() {
             home={home.data}
             onOpenDiagnostic={() => {
               captureCoursesScroll();
-              setRoute({ name: "diagnostic" });
+              setRoute({ name: "diagnostic", from: "courses" });
+            }}
+            onOpenAssessment={() => {
+              captureCoursesScroll();
+              setRoute({ name: "assessment", from: "courses" });
             }}
           />
         }
@@ -1045,7 +1626,8 @@ export function App() {
             from: "courses",
           })
         }
-        onImport={() => setRoute({ name: "courseImport" })}
+        onImport={(mode) => setRoute({ name: "courseImport", mode, from: "courses" })}
+        onCreateBase={() => setRoute({ name: "baseCourse", from: "courses" })}
       />
     );
   } else {
@@ -1056,6 +1638,20 @@ export function App() {
           onOpenCourse={(id) =>
             setRoute({ name: "courseDetail", id, from: "me" })
           }
+          onOpenItem={(kind, id) => {
+            if (kind === "word") openWord(Number(id));
+            else if (kind === "chunk") openChunk(id);
+            else if (kind === "pattern") openPattern(id);
+          }}
+          onOpenAssessment={() => setRoute({ name: "assessment", from: "me" })}
+          onOpenAnchor={(anchor) => {
+            setRoute({
+              name: "reference",
+              kind: anchor.kind,
+              anchor: anchor.anchor,
+              from: "meReview",
+            });
+          }}
         />
       </div>
     );
@@ -1073,7 +1669,7 @@ export function App() {
   const badgeChip = (t: Tab) => {
     const badge = navBadge(t);
     return badge > 0 ? (
-      <span className="absolute -right-3 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--danger-fill)] px-1 text-[10px] font-bold leading-none text-white">
+      <span className="absolute -right-3 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--danger-fill)] px-1 text-[11px] font-bold leading-none text-white">
         {badge > 99 ? "99+" : badge}
       </span>
     ) : null;
@@ -1081,7 +1677,7 @@ export function App() {
 
   const showTabBar = route.name === "tab" && !detail;
   return (
-    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
+    <div className="min-h-dvh-safe bg-[var(--bg)] text-[var(--text)]">
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
       {/* Tablet navigation rail (>=840px), replaces the bottom bar */}
       <nav
@@ -1146,7 +1742,7 @@ export function App() {
                 aria-pressed={tab === t}
                 aria-label={navLabel(t, label)}
                 onClick={() => goTab(t)}
-                className={`flex min-h-14 flex-col items-center justify-center gap-0.5 pb-1 pt-2 text-[10px] font-medium ${
+                className={`flex min-h-14 flex-col items-center justify-center gap-0.5 pb-1 pt-2 text-[11px] font-medium ${
                   tab === t ? "text-[var(--accent)]" : "text-[var(--dim)]"
                 }`}
               >

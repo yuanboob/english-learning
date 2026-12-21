@@ -11,7 +11,9 @@ Switch,
 ProgressBar,
 PronunciationRow,
 todayLocal,
+tzOffsetMinutes,
 } from "./shared";
+import { useSessionSnapshot } from "./session";
 
 type DiagData = ApiResponse<typeof api, "getDiagnostic">;
 type DiagItem = DiagData["items"][number];
@@ -54,6 +56,17 @@ export function Diagnostic({
     "submitChunkDiagnostic"
   > | null>(null);
 
+  const chunkSession = useSessionSnapshot(
+    "diagnostic-chunks",
+    phase === "chunks" ? { localDate: todayLocal(), chunkIndex, chunkAnswers, chunkRevealed, chunkScore } : null,
+    (snap) => {
+      setChunkIndex(snap.chunkIndex);
+      setChunkAnswers(snap.chunkAnswers);
+      setChunkRevealed(snap.chunkRevealed);
+      setChunkScore(snap.chunkScore);
+      setPhase("chunks");
+    },
+  );
   const recordRef = useRef<(a: Answer) => void>(() => undefined);
   useEffect(() => {
     if (phase !== "words" || pendingRating !== "不会") return;
@@ -115,9 +128,6 @@ export function Diagnostic({
   // 然后直接进课程学习（setCurrentCourse 服务端同时置 active/取消归档）。
   const joinRecommended = useMutation({
     mutationFn: async (cefr: string) => {
-      await api.updateSettings({
-        startCefr: cefr as "A1" | "A2" | "B1" | "B2" | "C1" | "C2",
-      });
       await api.setCurrentCourse({ courseId: `cefr-${cefr}` });
       return cefr;
     },
@@ -131,8 +141,7 @@ export function Diagnostic({
   });
 
   const applyStart = useMutation({
-    mutationFn: (cefr: string) =>
-      api.updateSettings({ startCefr: cefr as "A1" | "A2" | "B1" | "B2" | "C1" | "C2" }),
+    mutationFn: (cefr: string) => api.setCurrentCourse({ courseId: `cefr-${cefr}` }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["home"] });
       onStartLearning();
@@ -144,6 +153,7 @@ export function Diagnostic({
     mutationFn: (list: { chunkId: string; can: boolean }[]) =>
       api.submitChunkDiagnostic({ answers: list, localDate: todayLocal() }),
     onSuccess: (r) => {
+      chunkSession.clear();
       setChunkResult(r);
       queryClient.invalidateQueries({ queryKey: ["home"] });
       queryClient.invalidateQueries({ queryKey: ["diagnostic"] });
@@ -162,6 +172,33 @@ export function Diagnostic({
       queryClient.invalidateQueries({ queryKey: ["course-today"] });
     },
     onError: (e) => setNotice(`设置失败：${e.message}`),
+  });
+
+  // 技能课推荐：低分先拼读解码+功能词，高分/备考先阅读+写作；
+  // 一键加入在学（计入负荷），不设当前、不抢主课。
+  const coursesQuery = useQuery({
+    queryKey: ["courses", todayLocal()],
+    queryFn: () =>
+      api.listCourses({ localDate: todayLocal(), tzOffsetMinutes: tzOffsetMinutes() }),
+    enabled: phase === "result",
+  });
+  const joinSkill = useMutation({
+    mutationFn: async (names: string[]) => {
+      const all = coursesQuery.data?.courses ?? [];
+      for (const name of names) {
+        const course = all.find((c) => c.name === name && !c.archived);
+        if (course && !course.active) {
+          await api.updateCourse({ courseId: course.id, active: true });
+        }
+      }
+      return names;
+    },
+    onSuccess: (names) => {
+      setNotice(`已加入在学：${names.join("、")}（未设当前，在课程页技能课区学）`);
+      queryClient.invalidateQueries({ queryKey: ["courses"] });
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+    },
+    onError: (e) => setNotice(`加入技能课失败：${e.message}`),
   });
 
   const header = (
@@ -438,6 +475,41 @@ export function Diagnostic({
               </div>
             ))}
           </div>
+          {(() => {
+            const currentName = coursesQuery.data?.courses.find(
+              (c) => c.id === coursesQuery.data?.currentCourseId,
+            )?.name ?? "";
+            const low = result.suggestedStart === "A1" || result.suggestedStart === "A2";
+            const exam = currentName.includes("备考");
+            const names = low && !exam ? ["拼读解码课", "句法与造句"] : ["阅读课", "写作课"];
+            const displayNames = low && !exam
+              ? ["拼读法训练", "造句法训练"]
+              : names;
+            const found = names
+              .map((name) => coursesQuery.data?.courses.find((c) => c.name === name && !c.archived))
+              .filter((c): c is NonNullable<typeof c> => Boolean(c));
+            if (found.length === 0) return null;
+            const allActive = found.every((c) => c.active);
+            return (
+              <div className="mt-5 rounded-[16px] bg-[var(--fill)] p-4">
+                <p className="text-sm">
+                  支线推荐：<span className="font-semibold">{displayNames.join(" + ")}</span>
+                  <span className="text-[var(--dim)]">
+                    {low && !exam ? "（零基础先补拼读与句法零件）" : "（与备考并行练输入输出）"}
+                  </span>
+                </p>
+                <button
+                  type="button"
+                  disabled={joinSkill.isPending || allActive}
+                  aria-label={`把${displayNames.join("和")}加入在学，不设为当前课程`}
+                  onClick={() => joinSkill.mutate(names)}
+                  className="mt-2.5 min-h-11 w-full rounded-[12px] bg-[var(--surface)] px-4 font-semibold text-[var(--accent)] disabled:opacity-50"
+                >
+                  {allActive ? "已在在学" : joinSkill.isPending ? "加入中…" : "加入在学（不设当前）"}
+                </button>
+              </div>
+            );
+          })()}
           <div className="mt-6 flex flex-col gap-2">
             <button
               type="button"

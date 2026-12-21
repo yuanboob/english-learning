@@ -11,6 +11,7 @@ type Chunk,
 type SentencePattern,
 type Word,
 } from "./dataset";
+import { rootForWord } from "./roots-data";
 
 // ---------- shared shapes ----------
 
@@ -110,6 +111,22 @@ export const wordDetail = z.object({
       meaningsZh: z.string(),
     }),
   ),
+  /** 词根词族一行：所属 36 词根之一 + 同根词 chips 互跳；无则 null。 */
+  rootFamily: z
+    .object({
+      root: z.string(),
+      meaning: z.string(),
+      stage: z.string(),
+      words: z.array(
+        z.object({
+          id: z.number(),
+          word: z.string(),
+          cefr: z.string(),
+          meaningsZh: z.string(),
+        }),
+      ),
+    })
+    .nullable(),
   synonymsResolved: z.array(
     z.object({ id: z.number(), word: z.string(), cefr: z.string() }),
   ),
@@ -181,6 +198,18 @@ export const chunkDetail = z.object({
       z.object({ text: z.string(), record: phonicsRecordShape.nullable() }),
     ),
   }),
+  /** 交叉索引：同头词的相关句型/词块（详情页一行 chips 互跳）。 */
+  relatedPatterns: z.array(
+    z.object({
+      id: z.string(), pattern: z.string(), meaningsZh: z.string(),
+      cefr: z.string(), group: z.string(),
+    }),
+  ),
+  relatedChunks: z.array(
+    z.object({
+      id: z.string(), chunk: z.string(), meaningsZh: z.string(), cefr: z.string(),
+    }),
+  ),
   /** Head words resolved in the 11,000-word library (reverse link). */
   headWords: z.array(
     z.object({ id: z.number(), word: z.string(), cefr: z.string() }),
@@ -210,6 +239,18 @@ export const patternDetail = z.object({
       z.object({ text: z.string(), record: phonicsRecordShape.nullable() }),
     ),
   }),
+  /** 交叉索引：同头词的相关句型/词块（详情页一行 chips 互跳）。 */
+  relatedPatterns: z.array(
+    z.object({
+      id: z.string(), pattern: z.string(), meaningsZh: z.string(),
+      cefr: z.string(), group: z.string(),
+    }),
+  ),
+  relatedChunks: z.array(
+    z.object({
+      id: z.string(), chunk: z.string(), meaningsZh: z.string(), cefr: z.string(),
+    }),
+  ),
   headWords: z.array(
     z.object({ id: z.number(), word: z.string(), cefr: z.string() }),
   ),
@@ -249,6 +290,9 @@ export const settingsShape = z.object({
   learningIntensity: z.enum(["auto", "D1", "D2", "D3"]),
   readStepEnabled: z.boolean(),
   autoReadEnabled: z.boolean(),
+  reviewWeekday: z.number().nullable(),
+  loadOverrideDate: z.string().nullable(),
+  sentenceParseEnabled: z.boolean(),
 });
 
 export const gradeEnum = z.enum(["again", "hard", "good", "easy"]);
@@ -285,6 +329,7 @@ export const libraryItemShape = z.object({
   overdue: z.boolean(),
   due: z.boolean(),
   starred: z.boolean(),
+  active: z.boolean(),
 });
 
 /** Chunk categories in learning-path order (not alphabetical). */
@@ -407,21 +452,24 @@ export async function loadSettings(ctx: Ctx) {
   return inserted;
 }
 
-export function settingsOut(s: typeof schema.settings.$inferSelect) {
+export function settingsOut(s: typeof schema.settings.$inferSelect, profile?: { startCefr: string; goalProfile: string }) {
   return {
     dailyNew: s.dailyNew,
     dailyMinutes: s.dailyMinutes,
     reviewCap: s.reviewCap,
     chunkDaily: s.chunkDaily,
     patternDaily: s.patternDaily,
-    startCefr: s.startCefr,
-    goalProfile: s.goalProfile,
+    startCefr: profile?.startCefr ?? s.startCefr,
+    goalProfile: profile?.goalProfile ?? s.goalProfile,
     accent: s.accent,
     phonicsEnabled: s.phonicsEnabled !== 0,
     currentCourseId: s.currentCourseId ?? null,
     learningIntensity: s.learningIntensity ?? "auto",
     readStepEnabled: (s.readStepEnabled ?? 1) !== 0,
     autoReadEnabled: (s.autoReadEnabled ?? 1) !== 0,
+    reviewWeekday: s.reviewWeekday ?? null,
+    loadOverrideDate: s.loadOverrideDate ?? null,
+    sentenceParseEnabled: (s.sentenceParseEnabled ?? 0) !== 0,
   };
 }
 
@@ -655,7 +703,8 @@ export async function saveSentence(
   itemId: string,
   sentence?: string,
 ): Promise<void> {
-  const text = sentence?.trim().slice(0, 500);
+  // 写作任务产出可达 300 词（约 2000 字符），上限与 gradeItem 对齐。
+  const text = sentence?.trim().slice(0, 4000);
   if (!text) return;
   const db = ctx.db<typeof schema>();
   const existing = await db
@@ -852,8 +901,26 @@ export async function enrichWord(word: Word): Promise<z.infer<typeof wordDetail>
       group: pat.group,
       subcategory: pat.subcategory,
     }));
+  const rootDef = rootForWord(word.word);
+  const rootFamily = rootDef
+    ? {
+        root: rootDef.root,
+        meaning: rootDef.meaning,
+        stage: rootDef.stage,
+        words: rootDef.family
+          .filter(([f]) => f !== word.word.toLowerCase())
+          .flatMap(([f, zh]) => {
+            const linked = byName.get(f);
+            return linked && linked.id !== word.id
+              ? [{ id: linked.id, word: linked.word, cefr: linked.cefr, meaningsZh: zh }]
+              : [];
+          })
+          .slice(0, 4),
+      }
+    : null;
   return {
     ...word,
+    rootFamily: rootFamily && rootFamily.words.length > 0 ? rootFamily : null,
     phonics: phonicsByWordId.get(word.id) ?? {
       uk: EMPTY_PHONICS,
       us: EMPTY_PHONICS,
@@ -899,6 +966,42 @@ export function displayChunkMeanings(meaningsZh: string): string {
     .join(" | ");
 }
 
+
+/**
+ * 交叉索引：以短语头词（跳过槽位/功能词）查同头词的词块与句型，
+ * 供词块↔句型↔动词详情页一行 chips 互跳；排除自身，各至多 6 条，
+ * 头词开头的优先、CEFR 低的优先。
+ */
+export async function relatedForPhrase(
+  phrase: string,
+  exclude: { chunkId?: string; patternId?: string } = {},
+) {
+  const { chunksByToken, patternsByToken } = await wordIndex();
+  const heads = phraseTokens(phrase).filter((t) => !HEAD_SKIP.has(t)).slice(0, 2);
+  const chunkMap = new Map<string, Chunk>();
+  const patternMap = new Map<string, SentencePattern>();
+  for (const head of heads) {
+    for (const c of chunksByToken.get(head) ?? []) {
+      if (c.id !== exclude.chunkId) chunkMap.set(c.id, c);
+    }
+    for (const pat of patternsByToken.get(head) ?? []) {
+      if (pat.id !== exclude.patternId) patternMap.set(pat.id, pat);
+    }
+  }
+  const headScore = (text: string) =>
+    heads.some((h) => text.toLowerCase().startsWith(h)) ? 0 : 1;
+  return {
+    relatedChunks: [...chunkMap.values()]
+      .sort((a, b) => headScore(a.chunk) - headScore(b.chunk) || cefrIndex(a.cefr) - cefrIndex(b.cefr) || a.chunk.localeCompare(b.chunk))
+      .slice(0, 6)
+      .map((c) => ({ id: c.id, chunk: c.chunk, meaningsZh: displayChunkMeanings(c.meaningsZh), cefr: c.cefr })),
+    relatedPatterns: [...patternMap.values()]
+      .sort((a, b) => headScore(a.pattern) - headScore(b.pattern) || cefrIndex(a.cefr) - cefrIndex(b.cefr) || a.pattern.localeCompare(b.pattern))
+      .slice(0, 6)
+      .map((pat) => ({ id: pat.id, pattern: pat.pattern, meaningsZh: displayChunkMeanings(pat.meaningsZh), cefr: pat.cefr, group: pat.group })),
+  };
+}
+
 /** Chunk detail with phonics parts and main/variant cross-links attached. */
 export async function chunkOut(
   chunk: Chunk,
@@ -935,6 +1038,7 @@ export async function chunkOut(
     meaningsZh: displayChunkMeanings(chunk.meaningsZh),
     variants,
     phonics: phonicsByChunkId.get(chunk.id) ?? { uk: [], us: [] },
+    ...(await relatedForPhrase(chunk.chunk, { chunkId: chunk.id })),
     headWords: await headWordsOf(chunk.chunk),
   };
 }
@@ -948,6 +1052,7 @@ export async function patternOut(
     ...pattern,
     meaningsZh: displayChunkMeanings(pattern.meaningsZh),
     phonics: phonicsByPatternId.get(pattern.id) ?? { uk: [], us: [] },
+    ...(await relatedForPhrase(pattern.pattern, { patternId: pattern.id })),
     headWords: await headWordsOf(pattern.pattern),
   };
 }

@@ -446,7 +446,7 @@ function PhonicsTools({
                     </span>
                     {ruleLabel(unit.rule) && (
                       <span
-                        className={`mt-0.5 whitespace-nowrap text-[10px] font-medium leading-tight ${
+                        className={`mt-0.5 whitespace-nowrap text-[11px] font-medium leading-tight ${
                           unit.rule === "exception"
                             ? "text-[var(--amber)]"
                             : "text-[var(--tertiary)]"

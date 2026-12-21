@@ -1,4 +1,4 @@
-import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 // The 11,000-word / 1,100-chunk / 400-pattern （搭配 300 + 语法 100) libraries
 // ship as a built-in dataset (server/src/data.ts). These tables hold only
@@ -9,6 +9,8 @@ export const settings = sqliteTable("settings", {
   // 每日量真值在课程（courses.daily_amount）。dailyNew/chunkDaily/
   // patternDaily 是旧全局字段，只保留兼容旧备份导入与内置课首次
   // 建行时的初始每日量，不再是真值（迁移 0018 起界面不再编辑）。
+  // 退役计划（治理批定版）：不删列不删数据——旧备份恢复仍要读它们；
+  // 待备份格式升 version 3 且不再需要兼容 v1/v2 时，再随迁移删列。
   dailyNew: integer("daily_new").notNull().default(12),
   dailyMinutes: integer("daily_minutes").notNull().default(45),
   // 单组复习上限：一次复习组最多取多少到期项。默认 40（迁移 0018
@@ -40,6 +42,14 @@ export const settings = sqliteTable("settings", {
   // 学步自动朗读开关：进入学步（新词）或展开（到期词）时自动读一遍整词，
   // 默认开。Column added in 0017.
   autoReadEnabled: integer("auto_read_enabled").notNull().default(1),
+  // 每周复习日：0 周日 … 6 周六，null = 不设。当天只复习不推新词
+  // （不改课程每日量）。Column added in 0022.
+  reviewWeekday: integer("review_weekday"),
+  // 负荷联动今日覆盖：等于今天时，复习日/到期过载减量今天不生效
+  // （一键恢复原量），明天自动失效。Column added in 0022.
+  loadOverrideDate: text("load_override_date"),
+  // 例句成分轻标注开关（主语/谓语/宾语），默认关保持极简。0022.
+  sentenceParseEnabled: integer("sentence_parse_enabled").notNull().default(0),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -59,8 +69,10 @@ export const wordProgress = sqliteTable("word_progress", {
   wrongCount: integer("wrong_count").notNull().default(0),
   starred: integer("starred").notNull().default(0),
   // Unified familiarity: "new" = 生词本， "known" = 熟词本， null = 未定/普通待学.
-  // Grading and manual marking write this same field; starred mirrors
-  // familiarity === "new" for backward compatibility.
+  // Grading and manual marking write this same field. starred is the
+  // independent 收藏 flag only (setItemStarred); it does not mirror
+  // familiarity and grading never writes it (migration 0015 cleared the
+  // old mirror values, familiarity kept the state losslessly).
   familiarity: text("familiarity", { enum: ["new", "known"] }),
   // Confidence tier tied to the last decision: low（不认识）/ midLow（不确定·手动生词）
   // / midHigh（认识）/ high（太熟了）. Null on legacy rows; derived on read.
@@ -190,6 +202,9 @@ export const userSentences = sqliteTable("user_sentences", {
 // legacy day-lesson table kept for provenance; live module status lives
 // in module_progress below. Curriculum content is static client data
 // (client/src/modules-data.ts); only progress is stored.
+// 退役计划（治理批定版）：course_lessons 与两处 self_check_json 不再
+// 读写，只随备份导出/恢复与清空保留溯源；不删表不删数据。待备份
+// 格式升 version 3 放弃 v1/v2 兼容时，再随迁移一并删除。
 export const courseState = sqliteTable("course_state", {
   id: integer("id").primaryKey(),
   startedLocalDate: text("started_local_date").notNull(),
@@ -259,6 +274,36 @@ export const courses = sqliteTable("courses", {
   // 内置课规则键（cefr-A1 / goal-备考 / chunks / patterns-collocation …）；
   // 自定义课为 null，引用在 course_items。
   builtinKey: text("builtin_key"),
+  // 课程类型（迁移 0024）：导入七型 vocabulary/chunk/sentence/passage/
+  // dialogue/mixed/skill（技能任务）；内置主线 vocabulary、词块课 chunk。
+  // 负荷按类型系数加权，练习分发以条目显式类型为准。
+  courseType: text("course_type", {
+    enum: ["vocabulary", "chunk", "sentence", "passage", "dialogue", "mixed", "skill"],
+  })
+    .notNull()
+    .default("vocabulary"),
+  // 货架角色（迁移 0024）：course 正常列课 / training 法表判分训练区
+  // 容器（货架不列课、进度徽章保留）/ guide 已归档导学。
+  courseRole: text("course_role", { enum: ["course", "training", "guide"] })
+    .notNull()
+    .default("course"),
+  // 技能链（迁移 0025）：reading/listening/speaking/writing/syntax/
+  // function/connectors/generic。货架分组与推荐只认
+  // course_type+course_role+skill_chain，不再按课名硬编码。
+  skillChain: text("skill_chain", {
+    enum: ["reading", "listening", "speaking", "writing", "syntax", "function", "connectors", "generic"],
+  }),
+  // 底座组课（迁移 0026）：rule_json 非空 = 规则课，引用按筛选条件
+  // 动态生成（同内置切片口径，不落 course_items）；为空 = 快照/材料
+  // 课，引用落在 course_items。source_kind 记来源：builtin 内置 /
+  // rule 底座规则课 / snapshot 底座组课快照（含旧自定义课）/
+  // material 导入材料（短文/对话/句子/技能/混合）/ wordlist 词表匹配。
+  ruleJson: text("rule_json"),
+  sourceKind: text("source_kind", {
+    enum: ["builtin", "rule", "snapshot", "material", "wordlist"],
+  })
+    .notNull()
+    .default("snapshot"),
   coverColor: text("cover_color").notNull().default("blue"),
   coverIcon: text("cover_icon").notNull().default("book"),
   dailyAmount: integer("daily_amount").notNull().default(12),
@@ -292,7 +337,10 @@ export const courseItems = sqliteTable("course_items", {
   // 课内备注 / 释义覆盖，只在本课显示，绝不回写基座。
   note: text("note"),
   meaningOverride: text("meaning_override"),
-});
+}, (t) => [
+  // 同课同条目只引用一次（迁移 0027 先去重再建唯一索引）。
+  uniqueIndex("course_items_course_kind_item_unique").on(t.courseId, t.kind, t.itemId),
+]);
 
 // 基座扩展：导入时基座没有、经用户确认建的自定义词条。
 export const customItems = sqliteTable("custom_items", {
@@ -304,6 +352,31 @@ export const customItems = sqliteTable("custom_items", {
   exampleEn: text("example_en").notNull().default(""),
   exampleZh: text("example_zh").notNull().default(""),
   sourceCourseId: text("source_course_id"),
+  // 显式条目类型（迁移 0023 加列回填，分类真值 server/src/item-types.ts）：
+  // word 词条 / rule 规则卡 / task 任务 / frame 框架 / root 词根卡。
+  // task_type 为任务练习类型，null = 走五步。旧备份恢复的无类型行
+  // 落默认 word/null，任务分发按标题规则兜底，行为不变。
+  itemType: text("item_type", {
+    enum: ["word", "rule", "task", "frame", "root", "sentence", "passage", "dialogue"],
+  })
+    .notNull()
+    .default("word"),
+  taskType: text("task_type", {
+    enum: [
+      "shadowing", "speaking", "writing", "phonics", "confusable",
+      "longSentence", "listening", "generic", "morphology",
+      "sentence", "passage", "dialogue",
+      "reading", "syntax", "function", "connectors",
+    ],
+  }),
+  // 结构化载荷（迁移 0024）：句子 {en,zh,tag} / 短文 {sentences,gist} /
+  // 对话 {turns}；content_hash 为内容去重键（同内容复用同一条目）。
+  payloadJson: text("payload_json"),
+  contentHash: text("content_hash"),
+  // 显式技能链（迁移 0025）：分发第一优先，标题/单元只作旧数据兜底。
+  skillChain: text("skill_chain", {
+    enum: ["reading", "listening", "speaking", "writing", "syntax", "function", "connectors", "generic"],
+  }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -351,6 +424,141 @@ export const sessionState = sqliteTable("session_state", {
   key: text("key").primaryKey(),
   stateJson: text("state_json").notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// ---------- P0：分级短文 + 错误日志周复盘 + 主动词（迁移 0019） ----------
+// 主动标记：造句/复述/写作里用过、跟读说对才点亮，与生熟本独立。
+export const activeMarks = sqliteTable("active_marks", {
+  kind: text("kind", { enum: ["word", "chunk", "pattern", "custom"] }).notNull(),
+  itemId: text("item_id").notNull(),
+  source: text("source").notNull().default("sentence"),
+  useCount: integer("use_count").notNull().default(1),
+  firstAt: integer("first_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  lastAt: integer("last_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 错误日志：五步/测验/专项答错自动汇入，A/B/C 分层，1/3/7/14/30 节奏重做。
+export const errorLog = sqliteTable("error_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind").notNull(),
+  itemId: text("item_id").notNull(),
+  title: text("title").notNull(),
+  wrongText: text("wrong_text").notNull().default(""),
+  correctText: text("correct_text").notNull().default(""),
+  errorType: text("error_type").notNull(),
+  layer: text("layer", { enum: ["A", "B", "C"] }).notNull().default("B"),
+  sourceMode: text("source_mode").notNull().default(""),
+  localDate: text("local_date").notNull(),
+  stage: integer("stage").notNull().default(0),
+  dueDate: text("due_date").notNull(),
+  resolved: integer("resolved").notNull().default(0),
+  hitCount: integer("hit_count").notNull().default(1),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 分级短文阅读记录：供周复盘统计阅读分钟/篇数与复述保存，不另开账。
+export const readingRecords = sqliteTable("reading_records", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  articleId: text("article_id").notNull(),
+  mode: text("mode").notNull().default("intensive"),
+  minutes: real("minutes").notNull().default(0),
+  retellJson: text("retell_json").notNull().default("{}"),
+  gistCorrect: integer("gist_correct"),
+  voiceRetell: integer("voice_retell").notNull().default(0),
+  localDate: text("local_date").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 恢复导入前的自动快照（迁移 0020）：整批撤销恢复回原状。
+// payload_json 与导出备份同格式（不含本表，避免递归）。
+export const backupSnapshots = sqliteTable("backup_snapshots", {
+  id: text("id").primaryKey(),
+  label: text("label").notNull().default(""),
+  payloadJson: text("payload_json").notNull(),
+  undone: integer("undone").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 周复盘建议一键应用记录：可撤销恢复原每日量。
+export const weeklyAdjustments = sqliteTable("weekly_adjustments", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  weekStart: text("week_start").notNull(),
+  courseId: text("course_id").notNull(),
+  prevDaily: integer("prev_daily").notNull(),
+  newDaily: integer("new_daily").notNull(),
+  suggestion: text("suggestion").notNull(),
+  undone: integer("undone").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// ---------- 第 3 批：任务课真练习产出（迁移 0021）+ 影子跟读 ----------
+// 任务条目（口语/写作/拼读判型/易混/长句/通用）的草稿与产出记录：
+// draft 每条目一份（写作/通用自动保存，结算后清除），done 为每次
+// 结算的产出（文本/词数/句数/秒数/自查勾选），供旧作重写对照与
+// 周复盘口语次数/写作句数/听力分钟计数。录音不落库，只记秒数。
+export const taskOutputs = sqliteTable("task_outputs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  itemId: text("item_id").notNull(),
+  taskType: text("task_type", {
+    enum: ["shadowing", "speaking", "writing", "phonics", "confusable", "longSentence", "listening", "generic", "morphology", "sentence", "passage", "dialogue", "reading", "syntax", "function", "connectors"],
+  }).notNull(),
+  status: text("status", { enum: ["draft", "done"] }).notNull().default("draft"),
+  text: text("text").notNull().default(""),
+  words: integer("words").notNull().default(0),
+  sentences: integer("sentences").notNull().default(0),
+  seconds: integer("seconds").notNull().default(0),
+  checklistJson: text("checklist_json").notNull().default("[]"),
+  localDate: text("local_date").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// ---------- 第 4 批：阶段评估 + 单元徽章（迁移 0022） ----------
+// 阶段评估只读抽样不改进度排期；报告落表可回看、与上次对比。
+export const stageAssessments = sqliteTable("stage_assessments", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  milestone: integer("milestone").notNull(),
+  localDate: text("local_date").notNull(),
+  activeDays: integer("active_days").notNull(),
+  total: integer("total").notNull(),
+  correct: integer("correct").notNull(),
+  scorePct: integer("score_pct").notNull(),
+  estimatedKnown: integer("estimated_known").notNull(),
+  suggestedStart: text("suggested_start").notNull(),
+  sectionsJson: text("sections_json").notNull().default("[]"),
+  strengthsJson: text("strengths_json").notNull().default("[]"),
+  weaknessesJson: text("weaknesses_json").notNull().default("[]"),
+  recommendation: text("recommendation").notNull().default(""),
+  suggestedCourseName: text("suggested_course_name"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 单元/整课完成徽章（克制版）：id = courseId:unitId 或 courseId:complete，
+// 幂等只发一次；进度口径与课程已学一致（reps>0 或熟词本）。
+export const badges = sqliteTable("badges", {
+  id: text("id").primaryKey(),
+  courseId: text("course_id").notNull(),
+  unitId: text("unit_id"),
+  title: text("title").notNull(),
+  earnedLocalDate: text("earned_local_date").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 删除墓碑（迁移 0025）：用户删掉的课程/条目默认不被预置导入、
+// 全书导入、词根导入与重构自动复活；只有显式重建/手动导入才清除
+// 对应墓碑。scope=course 时 item_key 为空串。
+export const deletionTombstones = sqliteTable("deletion_tombstones", {
+  id: text("id").primaryKey(),
+  scope: text("scope", { enum: ["course", "item"] }).notNull(),
+  courseName: text("course_name").notNull(),
+  itemKey: text("item_key").notNull().default(""),
+  title: text("title").notNull().default(""),
+  courseType: text("course_type"),
+  skillChain: text("skill_chain"),
+  deletedAt: integer("deleted_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
 });

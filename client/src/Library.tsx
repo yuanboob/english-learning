@@ -20,6 +20,7 @@ import { WordPhonicsHeader } from "./Phonics";
 import { AddToCourseButton } from "./AddToCourse";
 import { StarButton } from "./StarButton";
 import {
+ActiveBadge,
 Badge,
 CONFIDENCE_SHORT,
 DecisionBar,
@@ -53,7 +54,8 @@ type StatusFilter =
   | "review"
   | "unmarked"
   | "due"
-  | "pending";
+  | "pending"
+  | "active";
 type LibraryItem = ApiResponse<typeof api, "browseLibrary">["items"][number];
 
 interface BrowseParams {
@@ -118,6 +120,7 @@ const STATUS_OPTIONS: { value: StatusFilter; label: string }[] = [
   { value: "unmarked", label: "未标记" },
   { value: "due", label: "到期抽查" },
   { value: "pending", label: "生词待巩固" },
+  { value: "active", label: "主动词" },
 ];
 const SORT_LABELS: Record<Sort, string> = {
   queue: "学习队列",
@@ -266,6 +269,7 @@ function LibraryRow({
             size="sm"
           />
           <Badge>{item.cefr}</Badge>
+          {item.active && <ActiveBadge />}
           {item.kind === "word" && item.depth && (
             <Badge>{item.depth}</Badge>
           )}
@@ -357,7 +361,7 @@ function PagedList({
               localDate: todayLocal(),
               context: "manual",
             }),
-    onSuccess: (_data, item) => {
+    onSuccess: (_data) => {
       setNotice(
         `已移出${BOOK_LABELS[removeBook]}`,
       );
@@ -1113,7 +1117,7 @@ export function Library({
             <SlidersHorizontal size={16} strokeWidth={2.4} />
             筛选
             {activeFilterCount > 0 && (
-              <span className="absolute -right-1 -top-1 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[var(--danger-fill)] px-1 text-[11px] font-bold leading-none text-white">
+              <span className="absolute -right-1 -top-1 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[var(--danger-fill)] px-1 text-[12px] font-bold leading-none text-white">
                 {activeFilterCount}
               </span>
             )}
@@ -1753,7 +1757,9 @@ export function WordDetail({
               phonics={data.data.word.phonics}
               cefr={data.data.word.cefr}
               marks={
-                <FamiliarityMarks
+                <span className="flex items-center gap-1.5">
+                  {data.data.active && <ActiveBadge />}
+                  <FamiliarityMarks
                   familiarity={data.data.progress?.familiarity}
                   confidence={data.data.progress?.confidence}
                   status={data.data.progress?.status}
@@ -1761,7 +1767,8 @@ export function WordDetail({
                   legacySchedule={data.data.progress?.legacySchedule}
                   size="sm"
                   caption
-                />
+                  />
+                </span>
               }
             />
             <div className="hairline-t mt-4 pt-2">

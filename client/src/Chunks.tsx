@@ -1,20 +1,15 @@
-// 词块练习：简化五步闭环（学 → 选 → 拼）适配层，详情页在下方。
+// 词块详情页（练习统一走课程队列，旧词块会话组件已删）。
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "./api";
-import {
-FiveStepSession,
-fiveStepEntry,
-type FiveStepEntry,
-} from "./FiveStep";
 import { ChunkPhonicsTitle } from "./Phonics";
 import { AddToCourseButton } from "./AddToCourse";
 import { StarButton } from "./StarButton";
 import {
+ActiveBadge,
 Badge,
 ChunkBody,
 DecisionBar,
-EmptyState,
 ErrorState,
 FamiliarityMarks,
 Loading,
@@ -25,148 +20,20 @@ SectionTitle,
 STATUS_LABELS,
 effectiveConfidence,
 todayLocal,
-tzOffsetMinutes,
-type ChunkItem,
 } from "./shared";
-
-function toEntry(item: ChunkItem): FiveStepEntry {
-  return fiveStepEntry({
-    kind: "chunk",
-    id: item.chunk.id,
-    title: item.chunk.chunk,
-    meaningsZh: item.chunk.meaningsZh,
-    ipaUk: item.chunk.ipaUk,
-    ipaUs: item.chunk.ipaUs,
-    cefr: item.chunk.cefr,
-    facet: `${item.chunk.category} · ${item.chunk.subcategory}`,
-    exampleEn: item.chunk.example1En,
-    exampleZh: item.chunk.example1Zh,
-    example2En: item.chunk.example2En,
-    example2Zh: item.chunk.example2Zh,
-    isNew: item.isNew,
-    suggestedDepth: "D2",
-    progress: item.progress,
-    gradePreviews: item.gradePreviews,
-    detail: item.chunk,
-  });
-}
-
-export function ChunkSession({
-  nonce,
-  extra = false,
-  paused = false,
-  onExit,
-  onAgain,
-  onOpenWord,
-}: {
-  nonce: number;
-  extra?: boolean;
-  paused?: boolean;
-  onExit: () => void;
-  onAgain: (extra: boolean) => void;
-  onOpenWord?: (id: number) => void;
-}) {
-  const today = todayLocal();
-  const queue = useQuery({
-    queryKey: ["chunk-queue", nonce],
-    queryFn: () =>
-      api.getChunkQueue({ localDate: today, tzOffsetMinutes: tzOffsetMinutes(), extra }),
-    staleTime: Infinity,
-  });
-  const wrap = "mx-auto w-full max-w-[720px] px-4 sm:px-6 lg:max-w-[980px] lg:px-8";
-  if (queue.error) {
-    return (
-      <div className={wrap}>
-        <NavHeader title="词块练习" backLabel="退出词块练习" onBack={onExit} />
-        <ErrorState message={queue.error.message} onRetry={() => queue.refetch()} />
-      </div>
-    );
-  }
-  const dailyDone = Boolean(
-    queue.data &&
-      queue.data.dailySetting > 0 &&
-      queue.data.todayDone >= queue.data.dailySetting &&
-      queue.data.dueTotal === 0 &&
-      !extra,
-  );
-  return (
-    <FiveStepSession
-      sessionKey="five-chunk-session-v2"
-      title="词块练习"
-      backLabel="退出词块练习"
-      paused={paused}
-      initialEntries={queue.data ? queue.data.items.map(toEntry) : null}
-      emptyState={
-        <EmptyState
-          title={
-            dailyDone
-              ? "今日词块目标已达成"
-              : queue.data?.dailySetting === 0 && !extra
-                ? "词块课每日量为 0"
-                : "词块都练完了"
-          }
-          hint={
-            dailyDone
-              ? `今日已练 ${queue.data?.todayDone}/${queue.data?.dailySetting} 条，且没有到期词块。想多练就明确加练一组，不会悄悄超量。`
-              : queue.data?.dailySetting === 0 && !extra
-                ? "词块课每日量为 0，只练到期；现在没有到期的"
-                : "1,100 个词块已全部进入复习队列，到期后会再出现。搭配句型在句型练习里。"
-          }
-          action={
-            <div className="flex flex-wrap justify-center gap-2">
-              <button
-                type="button"
-                onClick={onExit}
-                className="min-h-12 rounded-[14px] bg-[var(--accent)] px-5 py-3 font-semibold text-[var(--on-accent)]"
-              >
-                回到今日
-              </button>
-              {(dailyDone || (queue.data?.dailySetting === 0 && !extra)) && (
-                <button
-                  type="button"
-                  onClick={() => onAgain(true)}
-                  className="min-h-12 rounded-[14px] bg-[var(--fill)] px-5 py-3 font-semibold"
-                >
-                  加练一组
-                </button>
-              )}
-            </div>
-          }
-        />
-      }
-      doneTitle="这一组词块练完了"
-      doneHint=""
-      againLabel="加练一组"
-      onExit={onExit}
-      onAgain={() => onAgain(true)}
-      onOpenWord={onOpenWord}
-      onGrade={(entry, grade, sentence, responseMs) =>
-        api.gradeItem({
-          kind: "chunk",
-          id: entry.item.id,
-          grade,
-          mode: "chunk",
-          ...(responseMs != null ? { responseMs } : {}),
-          ...(sentence ? { sentence } : {}),
-          ...(entry.requeues > 0 ? { requeue: true } : {}),
-          localDate: today,
-          tzOffsetMinutes: tzOffsetMinutes(),
-        })
-      }
-    />
-  );
-}
 
 export function ChunkDetail({
   chunkId,
   onBack,
   onOpenChunk,
   onOpenWord,
+  onOpenPattern,
 }: {
   chunkId: string;
   onBack: () => void;
   onOpenChunk?: (id: string) => void;
   onOpenWord?: (id: number) => void;
+  onOpenPattern?: (id: string) => void;
 }) {
   const queryClient = useQueryClient();
   const data = useQuery({
@@ -255,6 +122,7 @@ export function ChunkDetail({
             </div>
             <div className="mt-3 flex flex-wrap items-center gap-1.5">
               <Badge>{data.data.chunk.cefr}</Badge>
+              {data.data.active && <ActiveBadge />}
               <Badge>{data.data.chunk.category}</Badge>
               <Badge>{data.data.chunk.subcategory}</Badge>
               {data.data.chunk.chunkType !== data.data.chunk.category && (
@@ -266,7 +134,7 @@ export function ChunkDetail({
               )}
             </div>
             <div className="mt-4">
-              <ChunkBody chunk={data.data.chunk} showAll onOpenWord={onOpenWord} />
+              <ChunkBody chunk={data.data.chunk} showAll onOpenWord={onOpenWord} onOpenChunk={onOpenChunk} onOpenPattern={onOpenPattern} />
             </div>
           </article>
           {notice && (

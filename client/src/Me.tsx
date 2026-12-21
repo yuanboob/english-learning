@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRight, Clock, Download, Flame, GraduationCap, History, Layers, Split, Volume2 } from "lucide-react";
+import { Award, CalendarDays, ChevronRight, Clock, Download, Flame, GraduationCap, History, Layers, Split, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
 Bar,
@@ -13,6 +13,7 @@ import { api } from "./api";
 import sourceZipUrl from "./assets/english-learning-app-source.zip";
 import { ReviewCalendar, finishText } from "./Dashboard";
 import { PlanSection } from "./Modules";
+import { ReviewCenter, type KnowledgeAnchor } from "./ReviewCenter";
 import { useTransientNotice } from "./session";
 import {
 ACCENT_META,
@@ -218,10 +219,20 @@ function LegacyAndExport({ onNotice }: { onNotice: (text: string) => void }) {
 
 /**
  * 源码与数据备份：在底部「数据与维护」折叠区。源码 ZIP 为
- * 构建时打包的静态资源；JSON 备份走 exportProgressData。
+ * 构建时打包的静态资源；JSON 备份走 exportProgressData（全表、
+ * 带版本号、含会话快照标注），恢复走 preview/restore/undo。
  */
 function SourceAndBackup({ onNotice }: { onNotice: (text: string) => void }) {
+  const queryClient = useQueryClient();
   const today = todayLocal();
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [pendingJson, setPendingJson] = useState("");
+  const [pendingName, setPendingName] = useState("");
+  const [strategy, setStrategy] = useState<"skip" | "overwrite">("skip");
+  const snapshot = useQuery({
+    queryKey: ["backup-snapshot"],
+    queryFn: () => api.getLatestBackupSnapshot({}),
+  });
   const exportData = useMutation({
     mutationFn: () => api.exportProgressData({ localDate: today }),
     onSuccess: (data) => {
@@ -235,11 +246,57 @@ function SourceAndBackup({ onNotice }: { onNotice: (text: string) => void }) {
       a.remove();
       URL.revokeObjectURL(url);
       onNotice(
-        `备份已下载 · 日志 ${data.counts.reviewLog} 条`,
+        `备份已下载（版本 ${data.version}）· 课程 ${data.counts.courses ?? 0} 门 · 日志 ${data.counts.reviewLog ?? 0} 条 · 错误 ${data.counts.errorLog ?? 0} 条`,
       );
     },
     onError: (e) => onNotice(`导出失败：${e.message}`),
   });
+  const preview = useMutation({
+    mutationFn: (json: string) => api.previewBackup({ json }),
+    onError: (e) => {
+      setPendingJson("");
+      onNotice(`备份预览失败：${e.message}`);
+    },
+  });
+  const restore = useMutation({
+    mutationFn: () =>
+      api.restoreBackup({ json: pendingJson, strategy, localDate: today }),
+    onSuccess: (res) => {
+      setPendingJson("");
+      setPendingName("");
+      preview.reset();
+      onNotice(
+        `恢复完成：新增 ${res.inserted} 条 · 覆盖 ${res.overwritten} 条 · 跳过 ${res.skipped} 条。恢复前已自动快照，可撤销。`,
+      );
+      queryClient.invalidateQueries();
+    },
+    onError: (e) => onNotice(`恢复失败：${e.message}`),
+  });
+  const undo = useMutation({
+    mutationFn: (snapshotId: string) => api.undoRestore({ snapshotId }),
+    onSuccess: () => {
+      onNotice("已撤销恢复，回到恢复前原状。");
+      queryClient.invalidateQueries();
+    },
+    onError: (e) => onNotice(`撤销恢复失败：${e.message}`),
+  });
+  const pickFile = async (file: File | undefined) => {
+    if (!file) return;
+    if (file.size > 30_000_000) {
+      onNotice("备份文件超过 30MB，无法恢复");
+      return;
+    }
+    try {
+      const text = await file.text();
+      setPendingName(file.name);
+      setPendingJson(text);
+      setStrategy("skip");
+      preview.mutate(text);
+    } catch {
+      onNotice("读取备份文件失败，请重新选择");
+    }
+  };
+  const previewData = preview.data;
   return (
     <div>
       <SectionTitle>源码与数据备份</SectionTitle>
@@ -268,8 +325,283 @@ function SourceAndBackup({ onNotice }: { onNotice: (text: string) => void }) {
           {exportData.isPending ? "生成中…" : "导出进度备份 JSON"}
         </button>
         <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-          设置、进度、日志、诊断与造句（不含词库）。
+          全部课程与自定义词条、进度、日志、诊断、错误日志、阅读记录、主动标记与周复盘调整，含未完成会话快照（不含词库）。
         </p>
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".json,application/json"
+          aria-label="选择备份 JSON 文件恢复"
+          className="hidden"
+          onChange={(e) => {
+            void pickFile(e.target.files?.[0]);
+            e.target.value = "";
+          }}
+        />
+        <button
+          type="button"
+          disabled={preview.isPending || restore.isPending}
+          aria-label="从备份文件恢复进度"
+          onClick={() => fileRef.current?.click()}
+          className="mt-3 min-h-12 w-full rounded-[14px] bg-[var(--fill)] px-4 py-2.5 font-semibold disabled:opacity-50"
+        >
+          {preview.isPending ? "读取备份中…" : "从备份恢复…"}
+        </button>
+        {previewData && pendingJson && (
+          <div className="mt-3 rounded-[14px] bg-[var(--fill)] p-3.5" aria-label="恢复预览">
+            <p className="text-sm font-semibold">
+              {pendingName || "备份文件"} · 版本 {previewData.version}
+              {previewData.legacy ? "（旧版，兼容导入）" : ""}
+            </p>
+            <p className="mt-0.5 text-[13px] text-[var(--dim)]">
+              {previewData.exportedLocalDate ? `导出于 ${previewData.exportedLocalDate} · ` : ""}
+              共 {previewData.totalRows.toLocaleString()} 条 · 与现有冲突 {previewData.totalConflicts.toLocaleString()} 条
+              {previewData.includesSessionState ? " · 含会话快照" : ""}
+            </p>
+            <ul className="mt-2 grid grid-cols-2 gap-x-3 gap-y-0.5 text-[13px] text-[var(--dim)]">
+              {previewData.tables
+                .filter((t) => t.count > 0)
+                .map((t) => (
+                  <li key={t.key} className="flex justify-between gap-2">
+                    <span>{t.label}</span>
+                    <span className="tabular-nums">
+                      {t.count}
+                      {t.conflicts > 0 ? `（冲突 ${t.conflicts}）` : ""}
+                    </span>
+                  </li>
+                ))}
+            </ul>
+            <div className="mt-3 grid grid-cols-2 gap-2" role="group" aria-label="冲突策略">
+              <button
+                type="button"
+                aria-pressed={strategy === "skip"}
+                aria-label="冲突策略：跳过已存在"
+                onClick={() => setStrategy("skip")}
+                className={`min-h-11 rounded-[12px] px-2 text-sm font-semibold ${strategy === "skip" ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--surface)] text-[var(--dim)]"}`}
+              >
+                跳过已存在
+              </button>
+              <button
+                type="button"
+                aria-pressed={strategy === "overwrite"}
+                aria-label="冲突策略：覆盖已有进度"
+                onClick={() => setStrategy("overwrite")}
+                className={`min-h-11 rounded-[12px] px-2 text-sm font-semibold ${strategy === "overwrite" ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--surface)] text-[var(--dim)]"}`}
+              >
+                覆盖已有进度
+              </button>
+            </div>
+            <p className="mt-1.5 text-[13px] text-[var(--dim)]">
+              {strategy === "skip"
+                ? "只补备份里有、现在没有的条目，现有进度不动。"
+                : "冲突条目以备份为准，备份里没有的现有条目保留。"}
+              恢复前自动快照，可整批撤销。
+            </p>
+            <div className="mt-2.5 flex gap-2">
+              <button
+                type="button"
+                disabled={restore.isPending}
+                aria-label="确认恢复这份备份"
+                onClick={() => restore.mutate()}
+                className="min-h-12 flex-1 rounded-[12px] bg-[var(--accent)] font-semibold text-[var(--on-accent)] disabled:opacity-50"
+              >
+                {restore.isPending ? "恢复中…" : "确认恢复"}
+              </button>
+              <button
+                type="button"
+                aria-label="取消恢复"
+                onClick={() => {
+                  setPendingJson("");
+                  setPendingName("");
+                  preview.reset();
+                }}
+                className="min-h-12 flex-1 rounded-[12px] bg-[var(--surface)] font-semibold"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        )}
+        {snapshot.data?.snapshot && !pendingJson && (
+          <button
+            type="button"
+            disabled={undo.isPending}
+            aria-label={`撤销上次恢复，回到${snapshot.data.snapshot.label}原状`}
+            onClick={() => undo.mutate(snapshot.data.snapshot?.id as string)}
+            className="mt-3 min-h-12 w-full rounded-[14px] bg-[var(--fill)] px-4 py-2.5 font-semibold disabled:opacity-50"
+          >
+            {undo.isPending ? "撤销中…" : `撤销上次恢复（${snapshot.data.snapshot.label}）`}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+
+type GovCategory = "orphans" | "deletedBatches" | "expiredSnapshots" | "duplicateRefs" | "classification";
+
+/**
+ * 治理清理（批3）：先预览清单再选类清理，清理前自动全量快照，
+ * 可整批撤销。孤儿条目含进度时明示，绝不静默删数据。
+ */
+function GovernanceCleanup({ onNotice }: { onNotice: (text: string) => void }) {
+  const queryClient = useQueryClient();
+  const today = todayLocal();
+  const [selected, setSelected] = useState<Set<GovCategory>>(new Set());
+  const [confirming, setConfirming] = useState(false);
+  const [doneSnapshot, setDoneSnapshot] = useState<string | null>(null);
+  const preview = useMutation({
+    mutationFn: () => api.getGovernancePreview({ localDate: today }),
+    onError: (e) => onNotice(`治理预览失败：${e.message}`),
+  });
+  const cleanup = useMutation({
+    mutationFn: () =>
+      api.applyGovernanceCleanup({ localDate: today, categories: [...selected] }),
+    onSuccess: (res) => {
+      setConfirming(false);
+      setDoneSnapshot(res.snapshotId);
+      onNotice(
+        `治理清理完成：孤儿条目 ${res.orphans} · 已删批次 ${res.deletedBatches} · 过期快照 ${res.expiredSnapshots} · 重复引用 ${res.duplicateRefs} · 分类校正 ${res.classification}。清理前已快照，可整批撤销。`,
+      );
+      preview.reset();
+      queryClient.invalidateQueries();
+    },
+    onError: (e) => onNotice(`治理清理失败：${e.message}`),
+  });
+  const undo = useMutation({
+    mutationFn: (snapshotId: string) => api.undoRestore({ snapshotId }),
+    onSuccess: () => {
+      setDoneSnapshot(null);
+      onNotice("已撤销治理清理，回到清理前原状。");
+      queryClient.invalidateQueries();
+    },
+    onError: (e) => onNotice(`撤销治理清理失败：${e.message}`),
+  });
+  const data = preview.data;
+  const rows: { key: GovCategory; label: string; count: number; detail: string }[] = data
+    ? [
+        {
+          key: "orphans",
+          label: "孤儿自定义条目",
+          count: data.orphanItems.count,
+          detail:
+            data.orphanItems.count > 0
+              ? `无课程引用，其中 ${data.orphanItems.withProgress} 条带学习进度，清理会连进度一起删（可撤销）：${data.orphanItems.sample.slice(0, 8).map((i) => i.title).join("、")}${data.orphanItems.count > 8 ? "…" : ""}`
+              : "无课程引用的自定义条目",
+        },
+        { key: "deletedBatches", label: "已删课程的导入批次", count: data.deletedBatches.count, detail: "课程已不存在的导入记录" },
+        { key: "expiredSnapshots", label: "过期备份快照", count: data.expiredSnapshots.count, detail: "已撤销或超过 30 天且非最新一份" },
+        { key: "duplicateRefs", label: "重复课程引用", count: data.duplicateRefs, detail: "同课同条目多余引用，保留最早一条" },
+        {
+          key: "classification",
+          label: "分类轴矛盾",
+          count: data.classificationFixes.count,
+          detail: data.classificationFixes.sample.slice(0, 3).join("；") || "课程/条目类型、角色、技能链对账",
+        },
+      ]
+    : [];
+  const toggle = (key: GovCategory) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  return (
+    <div className="mt-6">
+      <SectionTitle>治理清理</SectionTitle>
+      <div className="rounded-[16px] bg-[var(--surface)] p-4">
+        <p className="text-sm leading-relaxed text-[var(--dim)]">
+          先看清单再选类清理；清理前自动全量快照，可整批撤销，不选的类别不动。
+        </p>
+        {!data ? (
+          <button
+            type="button"
+            disabled={preview.isPending}
+            aria-label="预览治理清理清单"
+            onClick={() => preview.mutate()}
+            className="mt-3 min-h-12 w-full rounded-[14px] bg-[var(--fill)] px-4 py-2.5 font-semibold disabled:opacity-50"
+          >
+            {preview.isPending ? "统计中…" : "预览清理清单"}
+          </button>
+        ) : (
+          <>
+            <ul className="mt-2 divide-y-[0.5px] divide-[var(--border)]">
+              {rows.map((row) => (
+                <li key={row.key}>
+                  <button
+                    type="button"
+                    disabled={row.count === 0}
+                    aria-pressed={selected.has(row.key)}
+                    aria-label={`${row.label} ${row.count} 条${row.count === 0 ? "，无可清理" : selected.has(row.key) ? "，已选清理" : "，点按选择清理"}`}
+                    onClick={() => toggle(row.key)}
+                    className="flex min-h-12 w-full items-center gap-2.5 py-2 text-left disabled:opacity-45"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-sm font-bold ${selected.has(row.key) ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--fill)] text-[var(--dim)]"}`}
+                    >
+                      {selected.has(row.key) ? "✓" : ""}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block font-semibold">
+                        {row.label} <span className="tabular-nums">{row.count}</span>
+                      </span>
+                      <span className="block text-[13px] leading-snug text-[var(--dim)]">{row.detail}</span>
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+            {rows.every((r) => r.count === 0) ? (
+              <p className="mt-2 text-sm font-semibold text-[var(--green)]" role="status">
+                没有可清理项，账本干净。
+              </p>
+            ) : !confirming ? (
+              <button
+                type="button"
+                disabled={selected.size === 0}
+                aria-label={`清理所选 ${selected.size} 类`}
+                onClick={() => setConfirming(true)}
+                className="mt-3 min-h-12 w-full rounded-[14px] bg-[var(--accent)] px-4 py-2.5 font-semibold text-[var(--on-accent)] disabled:opacity-50"
+              >
+                清理所选 {selected.size} 类…
+              </button>
+            ) : (
+              <div className="mt-3 flex gap-2">
+                <button
+                  type="button"
+                  disabled={cleanup.isPending}
+                  aria-label="确认执行治理清理，清理前自动快照"
+                  onClick={() => cleanup.mutate()}
+                  className="min-h-12 flex-1 rounded-[12px] bg-[var(--danger-fill)] font-semibold text-white disabled:opacity-50"
+                >
+                  {cleanup.isPending ? "清理中…" : "确认清理（先快照）"}
+                </button>
+                <button
+                  type="button"
+                  aria-label="取消治理清理"
+                  onClick={() => setConfirming(false)}
+                  className="min-h-12 flex-1 rounded-[12px] bg-[var(--fill)] font-semibold"
+                >
+                  取消
+                </button>
+              </div>
+            )}
+          </>
+        )}
+        {doneSnapshot && (
+          <button
+            type="button"
+            disabled={undo.isPending}
+            aria-label="撤销刚才的治理清理"
+            onClick={() => undo.mutate(doneSnapshot)}
+            className="mt-3 min-h-12 w-full rounded-[14px] bg-[var(--fill)] px-4 py-2.5 font-semibold disabled:opacity-50"
+          >
+            {undo.isPending ? "撤销中…" : "撤销刚才的治理清理"}
+          </button>
+        )}
       </div>
     </div>
   );
@@ -283,9 +615,15 @@ function SourceAndBackup({ onNotice }: { onNotice: (text: string) => void }) {
 export function Me({
   settings,
   onOpenCourse,
+  onOpenItem,
+  onOpenAssessment,
+  onOpenAnchor,
 }: {
   settings: Settings;
   onOpenCourse: (courseId: string) => void;
+  onOpenItem?: (kind: string, itemId: string) => void;
+  onOpenAssessment?: () => void;
+  onOpenAnchor?: (anchor: KnowledgeAnchor) => void;
 }) {
   const queryClient = useQueryClient();
   const today = todayLocal();
@@ -337,6 +675,12 @@ export function Me({
   useEffect(() => {
     setForm((f) => ({ ...f, autoReadEnabled: settings.autoReadEnabled }));
   }, [settings.autoReadEnabled]);
+  useEffect(() => {
+    setForm((f) => ({ ...f, reviewWeekday: settings.reviewWeekday }));
+  }, [settings.reviewWeekday]);
+  useEffect(() => {
+    setForm((f) => ({ ...f, sentenceParseEnabled: settings.sentenceParseEnabled }));
+  }, [settings.sentenceParseEnabled]);
   // Numeric settings can change outside this form: sync when saved
   // values actually change.
   useEffect(() => {
@@ -490,6 +834,53 @@ export function Me({
     saveAutoRead.mutate(next);
   };
 
+  // 每周复习日：当天只复习不推新词（今日页明示，可一键恢复原量）。
+  const saveReviewWeekday = useMutation({
+    mutationFn: (reviewWeekday: number | null) =>
+      api.updateSettings({ reviewWeekday }),
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+      queryClient.invalidateQueries({ queryKey: ["course-today"] });
+      const names = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+      setNotice(
+        data.settings.reviewWeekday === null
+          ? "复习日已关闭：每天照常推新词。"
+          : `复习日设为${names[data.settings.reviewWeekday]}：当天只复习不推新词，今日页可一键恢复。`,
+      );
+    },
+    onError: (e) => {
+      setForm((f) => ({ ...f, reviewWeekday: settings.reviewWeekday }));
+      setNotice(`复习日保存失败，已恢复原设置：${e.message}`);
+    },
+  });
+  const chooseReviewWeekday = (next: number | null) => {
+    if (next === form.reviewWeekday || saveReviewWeekday.isPending) return;
+    setForm((f) => ({ ...f, reviewWeekday: next }));
+    saveReviewWeekday.mutate(next);
+  };
+
+  const saveSentenceParse = useMutation({
+    mutationFn: (sentenceParseEnabled: boolean) =>
+      api.updateSettings({ sentenceParseEnabled }),
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+      setNotice(
+        data.settings.sentenceParseEnabled
+          ? "例句成分标注已打开：详情例句标主语/谓语/宾语。"
+          : "例句成分标注已关闭。",
+      );
+    },
+    onError: (e, next) => {
+      setForm((f) => ({ ...f, sentenceParseEnabled: !next }));
+      setNotice(`成分标注保存失败，已恢复原设置：${e.message}`);
+    },
+  });
+  const chooseSentenceParse = (next: boolean) => {
+    if (next === form.sentenceParseEnabled || saveSentenceParse.isPending) return;
+    setForm((f) => ({ ...f, sentenceParseEnabled: next }));
+    saveSentenceParse.mutate(next);
+  };
+
   const reset = useMutation({
     mutationFn: () => api.resetProgress({ confirm: true }),
     onSuccess: () => {
@@ -622,7 +1013,7 @@ export function Me({
       ) : (
         <div className="mt-6 md:col-span-2 md:mt-5">
           <SectionTitle>学习概览</SectionTitle>
-          <div className="grid grid-cols-2 gap-2.5 md:grid-cols-5">
+          <div className="grid grid-cols-2 gap-2.5 md:grid-cols-3 xl:grid-cols-6">
             <StatCell
               label="连续学习"
               value={`${stats.data.totals.streak} 天`}
@@ -644,6 +1035,11 @@ export function Me({
               sub={`搭配 ${stats.data.totals.collocationPatternsStarted}/${stats.data.totals.totalCollocationPatterns} · 语法 ${stats.data.totals.grammarPatternsStarted}/${stats.data.totals.totalGrammarPatterns} · 生词本 ${stats.data.totals.newBookPatterns} · 熟词本 ${stats.data.totals.knownBookPatterns}`}
             />
             <StatCell
+              label="任务课"
+              value={`${stats.data.totals.taskLearned} / ${stats.data.totals.taskTotal}`}
+              sub={`产出 ${stats.data.totals.taskOutputs} 次 · 口语 ${stats.data.totals.taskSpeaking} · 写作 ${stats.data.totals.taskWriting}`}
+            />
+            <StatCell
               label="抽查通过率"
               value={
                 stats.data.totals.reviewAccuracy === null
@@ -660,6 +1056,8 @@ export function Me({
 
         </div>
       )}
+
+      <ReviewCenter onOpenItem={onOpenItem} onOpenAnchor={onOpenAnchor} />
 
       <div className="mt-8 md:mt-0">
         <SectionTitle>学习设置</SectionTitle>
@@ -857,6 +1255,93 @@ export function Me({
               onChange={chooseAutoRead}
             />
           </div>
+          <div>
+            <p className="flex items-center gap-2 text-[15px] font-medium">
+              <span
+                className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[8px] bg-[#5856d6] text-white"
+                aria-hidden="true"
+              >
+                <CalendarDays size={17} />
+              </span>
+              每周复习日
+            </p>
+            <div
+              className="mt-2 grid grid-cols-4 gap-[2px] rounded-[10px] bg-[var(--fill)] p-[2px]"
+              role="group"
+              aria-label="每周复习日选择"
+            >
+              {(
+                [
+                  [null, "不设"],
+                  [1, "周一"],
+                  [2, "周二"],
+                  [3, "周三"],
+                  [4, "周四"],
+                  [5, "周五"],
+                  [6, "周六"],
+                  [0, "周日"],
+                ] as const
+              ).map(([value, label]) => (
+                <button
+                  key={label}
+                  type="button"
+                  aria-pressed={form.reviewWeekday === value}
+                  aria-label={value === null ? "不设复习日" : `复习日设为${label}`}
+                  disabled={saveReviewWeekday.isPending}
+                  onClick={() => chooseReviewWeekday(value)}
+                  className={`min-h-11 rounded-[8px] px-1 py-1.5 text-sm disabled:opacity-60 ${
+                    form.reviewWeekday === value
+                      ? "bg-[var(--segmented-selected)] font-semibold shadow-[0_3px_8px_rgba(0,0,0,0.12),0_1px_1px_rgba(0,0,0,0.04)]"
+                      : "text-[var(--dim)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+              当天只复习不推新词，今日页明示且可一键恢复；到期过载也会自动减新词
+            </p>
+          </div>
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <p className="flex items-center gap-2 text-[15px] font-medium">
+                <span
+                  className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[8px] bg-[#00c7be] text-white"
+                  aria-hidden="true"
+                >
+                  <Split size={17} />
+                </span>
+                例句成分标注
+              </p>
+              <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+                详情例句标主语/谓语/宾语，例句旁也可开关
+              </p>
+            </div>
+            <Switch
+              checked={form.sentenceParseEnabled}
+              label="例句成分标注开关"
+              onChange={chooseSentenceParse}
+            />
+          </div>
+          {onOpenAssessment && (
+            <button
+              type="button"
+              onClick={onOpenAssessment}
+              aria-label="打开阶段评估与历史报告"
+              className="flex min-h-12 w-full items-center gap-2 text-left text-[15px] font-medium"
+            >
+              <span
+                className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[8px] bg-[#ff9500] text-white"
+                aria-hidden="true"
+              >
+                <Award size={17} />
+              </span>
+              阶段评估
+              <span className="ml-auto text-sm font-normal text-[var(--dim)]">30/60/90 天 · 历史报告</span>
+              <ChevronRight size={17} className="shrink-0 text-[var(--tertiary)]" />
+            </button>
+          )}
           <p className="text-[13px] leading-relaxed text-[var(--dim)]">
             起始层 {settings.startCefr} · 目标画像 {settings.goalProfile}
             <span className="ml-1.5">随所选课程同步</span>
@@ -1010,12 +1495,13 @@ export function Me({
         <div className="pb-4">
           <SourceAndBackup onNotice={setNotice} />
           <LegacyAndExport onNotice={setNotice} />
+          <GovernanceCleanup onNotice={setNotice} />
       <div className="mt-4 rounded-[16px] bg-[var(--fill)] p-4">
         <p className="flex items-center gap-1.5 font-semibold">
           <Flame size={16} className="text-[var(--danger-fill)]" fill="currentColor" /> 危险区
         </p>
         <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-          清空进度、日志与诊断，不可恢复。
+          清空：全部进度、日志、诊断、造句、知识专栏、错误日志、阅读记录、主动标记、周复盘调整、任务产出与草稿、阶段评估、单元徽章、会话快照与弹性计划。保留：课程结构、自定义词条、导入批次与学习设置。不可恢复，建议先导出备份。
         </p>
         {!confirmReset ? (
           <button

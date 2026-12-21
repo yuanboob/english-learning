@@ -83,7 +83,7 @@ function TargetBar({
 function PlanTargets({ data }: { data: PlanState }) {
   return (
     <div className="mt-3.5 grid gap-3 sm:grid-cols-3 sm:gap-5">
-      <TargetBar label="识别词" value={data.learnedWords} target={PLAN.targets.words} />
+      <TargetBar label="已学词" value={data.learnedWords} target={PLAN.targets.words} />
       <TargetBar label="词块" value={data.chunksStarted} target={PLAN.targets.chunks} />
       <TargetBar label="句型" value={data.patternsStarted} target={PLAN.targets.patterns} />
     </div>
@@ -1002,59 +1002,95 @@ function StoryView({
   );
 }
 
+/**
+ * 拼读 / 句法是两个独立专栏页：点「拼读」只进拼读页（巧记故事
+ * 总览 + 干货条目 + 互动音标表入口），点「句法」只进句法页。
+ * 页内不再放拼读/句法切换，标题、副标题、条目都只属于本专栏；
+ * 从条目返回仍停在本专栏（详情栈覆盖，底层页不卸载）。
+ */
 export function ModulesHome({
-  initialKind,
+  kind,
   onBack,
+  backLabel = "返回知识",
   onOpenLesson,
+  onOpenPhonemeChart,
+  onOpenSkillCourse,
 }: {
-  initialKind: ModuleKind;
+  kind: ModuleKind;
   onBack: () => void;
+  backLabel?: string;
   onOpenLesson: (moduleId: string) => void;
+  onOpenPhonemeChart?: () => void;
+  /** 知识专栏（查）→ 技能课（学）互链：拼读→拼读解码，句法→句法与造句。 */
+  onOpenSkillCourse?: (name: string) => void;
 }) {
-  const [kind, setKind] = useState<ModuleKind>(initialKind);
   useEffect(() => {
     window.scrollTo(0, 0);
   }, []);
-  const lessons = kind === "phonics" ? PHONICS_LESSONS : GRAMMAR_LESSONS;
-  const groups = kind === "phonics" ? PHONICS_GROUPS : GRAMMAR_GROUPS;
+  const isPhonics = kind === "phonics";
+  const columnLabel = isPhonics ? "拼读" : "句法";
+  const lessons = (isPhonics ? PHONICS_LESSONS : GRAMMAR_LESSONS).filter(
+    (l) => l.kind === kind,
+  );
+  const groups = isPhonics ? PHONICS_GROUPS : GRAMMAR_GROUPS;
   return (
     <div className="px-4 pb-28 sm:px-6 md:pb-12 lg:px-8">
-      <NavHeader title="知识专栏" backLabel="返回" onBack={onBack} />
+      <NavHeader title={`${columnLabel}专栏`} backLabel={backLabel} onBack={onBack} />
       <div className="mx-auto w-full max-w-[760px]">
-        <h1 className="large-title pt-3">知识专栏</h1>
+        <h1 className="large-title pt-3">{columnLabel}专栏</h1>
         <p className="mt-1 text-sm text-[var(--dim)]">
-          拼读先读巧记故事总览，再查干货条目；句法看结构，随时翻看
+          {isPhonics
+            ? "先读巧记故事总览，再查干货条目"
+            : `${lessons.length} 项 · 看结构，随时翻看`}
         </p>
-        <div
-          className="mt-4 grid grid-cols-2 gap-[2px] rounded-[10px] bg-[var(--fill)] p-[2px]"
-          role="group"
-          aria-label="知识专栏切换"
-        >
-          {(
-            [
-              { k: "phonics" as ModuleKind, label: "拼读" },
-              { k: "grammar" as ModuleKind, label: "句法" },
-            ]
-          ).map(({ k, label }) => (
+
+        {isPhonics && onOpenPhonemeChart && (
+          <div className="mt-5 overflow-hidden rounded-[20px] bg-[var(--surface)]">
             <button
-              key={k}
               type="button"
-              aria-pressed={kind === k}
-              aria-label={`${label}专栏`}
-              onClick={() => setKind(k)}
-              className={`min-h-11 rounded-[8px] px-1 py-1.5 text-[15px] ${
-                kind === k
-                  ? "bg-[var(--segmented-selected)] font-semibold shadow-[0_3px_8px_rgba(0,0,0,0.12),0_1px_1px_rgba(0,0,0,0.04)]"
-                  : "text-[var(--dim)]"
-              }`}
+              onClick={onOpenPhonemeChart}
+              aria-label="打开互动音标表，44 音素分组网格"
+              className="flex min-h-14 w-full items-center gap-3 px-4 py-3 text-left"
             >
-              {label}
+              <span className="flex w-6 shrink-0 items-center justify-center text-sm font-semibold text-[var(--dim)]">
+                44
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block font-semibold leading-snug">互动音标表</span>
+                <span className="block text-[13px] leading-snug text-[var(--dim)]">
+                  44 音素 · 点格看要领
+                </span>
+              </span>
+              <ChevronRight size={16} className="shrink-0 text-[var(--tertiary)]" />
             </button>
-          ))}
-        </div>
+          </div>
+        )}
+
+        {onOpenSkillCourse && (
+          <button
+            type="button"
+            onClick={() =>
+              onOpenSkillCourse(isPhonics ? "拼读解码课" : "句法与造句")
+            }
+            aria-label={
+              isPhonics
+                ? "去拼读法训练区练判型切分"
+                : "去造句法训练区练造句"
+            }
+            className="mt-5 flex min-h-12 w-full items-center justify-between rounded-[16px] bg-[var(--surface)] px-4 py-3 text-left font-semibold text-[var(--accent)]"
+          >
+            <span>
+              {isPhonics ? "去拼读法训练区练判型" : "去造句法训练区练造句"}
+            </span>
+            <ChevronRight size={17} className="shrink-0" />
+          </button>
+        )}
 
         {groups.map((group) => {
-          const groupLessons = lessons.filter((l) => l.group === group);
+          const groupLessons = lessons.filter(
+            (l) => l.kind === kind && l.group === group,
+          );
+          if (groupLessons.length === 0) return null;
           return (
             <section key={group} className="mt-7" aria-label={group}>
               <SectionTitle>{group}</SectionTitle>
@@ -1114,7 +1150,11 @@ export function ModuleLessonView({
   if (!lesson) {
     return (
       <div className="px-4 pb-28 sm:px-6 md:pb-12 lg:px-8">
-        <NavHeader title="知识专栏" backLabel="返回" onBack={onBack} />
+        <NavHeader
+          title={moduleId.startsWith("grammar") ? "造句法" : "拼读法"}
+          backLabel="返回"
+          onBack={onBack}
+        />
         <p className="mx-auto max-w-[760px] pt-6 text-[var(--dim)]">这一条不存在。</p>
       </div>
     );
@@ -1133,12 +1173,12 @@ export function ModuleLessonView({
     <div className="px-4 pb-28 sm:px-6 md:pb-12 lg:px-8">
       <NavHeader
         title={headerTitle}
-        backLabel="返回知识专栏"
+        backLabel={`返回${lesson.kind === "phonics" ? "拼读" : "句法"}专栏`}
         onBack={onBack}
       />
       <div className="mx-auto w-full max-w-[760px]">
         <p className="pt-3 text-sm font-semibold text-[var(--accent)]">
-          {lesson.kind === "phonics" ? "拼读专栏" : "句法专栏"} · {lesson.group}
+          {lesson.kind === "phonics" ? "拼读法" : "造句法"} · {lesson.group}
         </p>
         <h1 className="mt-1 text-[28px] font-bold leading-tight tracking-tight">
           {lesson.title}
@@ -1180,7 +1220,7 @@ export function ModuleLessonView({
                   </button>
                 ))}
                 <p className="w-full text-xs text-[var(--dim)]">
-                  点音素看要领、口型与举一反三；完整网格在课程页「知识」区「互动音标表」。
+                  点音素看要领、口型与举一反三；完整网格在拼读法「互动音标表」。
                 </p>
               </div>
             </section>

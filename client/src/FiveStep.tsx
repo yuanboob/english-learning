@@ -1,6 +1,7 @@
 // 五步学习闭环（第 2 批）：学 → 读 → 选 → 拼 → 写，强度由 D1/D2/D3
 // 决定，词块/句型走简化版同框架。所有条目（词/词块/句型/自定义）共用
 // 这一套会话、步进、结算与持久化；结算只经统一 gradeItem 入账一本账。
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 BookOpen,
@@ -28,11 +29,21 @@ useState,
 type PointerEvent as ReactPointerEvent,
 type ReactNode,
 } from "react";
+import type { Actions } from "../../server/src/actions";
 import { api } from "./api";
 import { ChunkPhonicsTitle } from "./Phonics";
 import { openPhonemeCard } from "./phonemes-data";
 import { useSessionSnapshot, useTransientNotice } from "./session";
 import { StarButton } from "./StarButton";
+import {
+TaskPractice,
+classifyTask,
+taskHidesInstructions,
+type TaskCompletion,
+type TaskError,
+type TaskType,
+} from "./TaskPractice";
+import { detectSkillChain, oneLineHint } from "../../server/src/skill-flow";
 import {
 ChunkBody,
 FamiliarityMarks,
@@ -63,6 +74,8 @@ type SentencePattern,
 type Word,
 } from "./shared";
 
+const FIELDS = actionFields<typeof Actions>();
+
 export type FiveStepKind = "word" | "chunk" | "pattern" | "custom";
 export type Depth = "D1" | "D2" | "D3";
 export type StepKey = "learn" | "read" | "choose" | "spell" | "write";
@@ -78,6 +91,14 @@ export interface FiveStepItem {
   facet?: string;
   unitTitle?: string;
   note?: string | null;
+  // 自定义条目显式类型（custom_items.item_type/task_type，队列下发）；
+  // 缺失时任务分发按标题规则兜底（旧会话快照/旧备份恢复）。
+  itemType?: string | null;
+  taskType?: string | null;
+  /** 显式技能链（分发第一优先，标题只作旧数据兜底）。 */
+  skillChain?: string | null;
+  /** 类型化条目结构化载荷（句子/短文/对话，主旨答案已剥离）。 */
+  payloadJson?: string | null;
   exampleEn: string;
   exampleZh: string;
   example2En?: string;
@@ -158,6 +179,11 @@ export interface FlowState {
   spell: SpellState;
   write: WriteState;
   read: ReadSummary | null;
+  // 第 3 批任务课真练习完成态（旧快照无此字段，按 null 处理）。
+  taskMeta?: TaskCompletion["meta"] | null;
+  taskErrors?: TaskError[];
+  taskSuggested?: Grade | null;
+  taskSpoke?: boolean;
   selectedGrade: Grade | null;
   completedGrade: Grade | null;
   completedLogId: number | null;
@@ -218,6 +244,12 @@ export function requiredSteps(
   depth: Depth,
   readStepEnabled: boolean,
 ): StepKey[] {
+  // 任务/技能流程条目（含写作/功能/连接课内的词块句型引用）：只走
+  // 学步，学步内嵌四/五步自动流程真做一遍，结算走统一 gradeItem。
+  // 必须排在词块/句型简化步之前，否则技能引用会被拉回学选拼。
+  if (classifyTask(item) || detectSkillChain(item)) {
+    return ["learn"];
+  }
   if (item.kind === "chunk" || item.kind === "pattern") {
     return ["learn", "choose", "spell"];
   }
@@ -256,6 +288,10 @@ function freshFlow(item: FiveStepItem, depth?: Depth): FlowState {
       showCanvas: false,
     },
     read: null,
+    taskMeta: null,
+    taskErrors: [],
+    taskSuggested: null,
+    taskSpoke: false,
     selectedGrade: null,
     completedGrade: null,
     completedLogId: null,
@@ -276,6 +312,7 @@ function stripDetail(entry: FiveStepEntry): FiveStepEntry {
 }
 
 export function suggestedGrade(flow: FlowState, steps: StepKey[]): Grade {
+  if (flow.taskSuggested) return flow.taskSuggested;
   const penalty = steps.reduce(
     (sum, step) => sum + (flow.results[step]?.penalty ?? 0),
     0,
@@ -853,7 +890,7 @@ function LearnStep({
                   onOpenPattern={onOpenPattern}
                 />
               )}
-              {chunkDetail && <ChunkBody chunk={chunkDetail} hideExamples onOpenWord={onOpenWord} />}
+              {chunkDetail && <ChunkBody chunk={chunkDetail} hideExamples onOpenWord={onOpenWord} onOpenChunk={onOpenChunk} onOpenPattern={onOpenPattern} />}
               {patternDetail && (
                 <>
                   <div className="mb-3 mt-2">
@@ -863,7 +900,7 @@ function LearnStep({
                       compact
                     />
                   </div>
-                  <PatternBody pattern={patternDetail} hideExamples onOpenWord={onOpenWord} />
+                  <PatternBody pattern={patternDetail} hideExamples onOpenWord={onOpenWord} onOpenChunk={onOpenChunk} onOpenPattern={onOpenPattern} />
                 </>
               )}
             </details>
@@ -2454,11 +2491,124 @@ function WriteStep({
         value={flow.sentence}
         onChange={(event) => onSentenceChange(event.target.value)}
         rows={2}
-        maxLength={500}
+        {...FIELDS.gradeItem.sentence}
         placeholder="Type your sentence…"
         className="headword mt-1.5 w-full rounded-[16px] bg-[var(--fill)] p-3.5 text-[16px] outline-none focus:ring-2 focus:ring-[var(--accent)]/40"
       />
       </details>
+    </div>
+  );
+}
+
+const TASK_LABELS: Record<TaskType, string> = {
+  shadowing: "影子跟读",
+  speaking: "口语练习",
+  writing: "写作练习",
+  phonics: "拼读判型",
+  confusable: "易混辨析",
+  longSentence: "长句拆解",
+  listening: "听力练习",
+  generic: "任务练习",
+  morphology: "词根词缀",
+  sentence: "句子练习",
+  passage: "短文精读",
+  dialogue: "情景对话",
+  reading: "阅读五步",
+  syntax: "造句法",
+  function: "功能词表",
+  connectors: "连接词表",
+};
+
+/**
+ * 任务条目学步：标题 + 任务说明 + 专用练习。判分题（拼读/易混/长句）
+ * 说明与例句里就是答案，完成前隐藏、完成后展开对照；口语/写作/通用
+ * 说明即任务要求，直接显示。完成自动进结算，结算页可回看重做。
+ */
+function TaskStep({
+  entry,
+  type,
+  onComplete,
+  onRedo,
+}: {
+  entry: FiveStepEntry;
+  type: TaskType;
+  onComplete: (c: TaskCompletion) => void;
+  onRedo: () => void;
+}) {
+  const { item, flow } = entry;
+  const done = flow.results.learn;
+  const hideInstructions = taskHidesInstructions(type) && !done;
+  return (
+    <div>
+      {(item.unitTitle || item.facet) && (
+        <p className="mb-2 text-[13px] text-[var(--dim)]">
+          {[item.unitTitle, TASK_LABELS[type], item.isNew ? "新学" : "到期抽查"]
+            .filter(Boolean)
+            .join(" · ")}
+        </p>
+      )}
+      <div className="flex items-start justify-between gap-3">
+        <h2 className="min-w-0 flex-1 break-words text-[28px] font-bold leading-[1.25]">
+          {item.title}
+        </h2>
+        <FamiliarityMarks
+          familiarity={item.progress?.familiarity}
+          confidence={item.progress?.confidence}
+          status={item.progress?.status}
+          dueAt={item.progress?.dueAt}
+          legacySchedule={item.progress?.legacySchedule}
+          size="sm"
+        />
+      </div>
+      {!hideInstructions && item.meaningsZh && !detectSkillChain(item) && (
+        <p className="mt-1.5 text-[15px] leading-relaxed text-[var(--dim)]">
+          {oneLineHint(item.meaningsZh, "")}
+        </p>
+      )}
+      {!hideInstructions && (item.meaningsZh.length > 72 || item.note || item.exampleEn) && (
+        <details className="mt-1">
+          <summary className="min-h-10 cursor-pointer py-2 text-sm font-medium text-[var(--accent)]">
+            说明
+          </summary>
+          {item.meaningsZh && (
+            <p className="text-[15px] leading-relaxed">{item.meaningsZh}</p>
+          )}
+          {item.note && (
+            <p className="mt-2 rounded-[12px] bg-[var(--accent-soft)] px-3 py-2 text-sm text-[var(--accent)]">
+              {item.note}
+            </p>
+          )}
+          {item.exampleEn && type !== "writing" && (
+            <p className="headword mt-2 text-[15px] leading-relaxed text-[var(--dim)]">
+              {item.exampleEn}
+            </p>
+          )}
+        </details>
+      )}
+      <div className="hairline-t mt-4 pt-4">
+        {done ? (
+          <div>
+            <p className="flex items-center gap-2 font-semibold text-[var(--green)]">
+              <Check size={18} aria-hidden="true" /> {done.detail}
+            </p>
+            <button
+              type="button"
+              onClick={onRedo}
+              aria-label="重新练习本条"
+              className="mt-2 inline-flex min-h-11 items-center gap-1 px-2 text-sm font-medium text-[var(--accent)]"
+            >
+              重新练习
+            </button>
+          </div>
+        ) : (
+          <TaskPractice
+            key={`${entry.key}:${flow.taskMeta ? "done" : "todo"}`}
+            item={item}
+            type={type}
+            onComplete={onComplete}
+          />
+        )}
+      </div>
     </div>
   );
 }
@@ -2473,6 +2623,7 @@ export function FiveStepSession({
   againLabel,
   paused = false,
   extraControls,
+  doneExtra,
   onExit,
   onAgain,
   onGrade,
@@ -2494,6 +2645,8 @@ export function FiveStepSession({
     index: number;
     resetSession: () => void;
   }) => ReactNode;
+  /** 只在完成页渲染（如单元徽章检查），克制庆祝。 */
+  doneExtra?: ReactNode;
   onExit: () => void;
   onAgain: () => void;
   onGrade: (
@@ -2502,6 +2655,12 @@ export function FiveStepSession({
     sentence: string,
     responseMs: number | null,
     depth: Depth,
+    extra?: {
+      spokeCorrect?: boolean;
+      mistakes?: ("choose" | "spell" | "read" | "write")[];
+      taskMeta?: TaskCompletion["meta"];
+      taskErrors?: TaskError[];
+    },
   ) => Promise<GradeOutcome>;
   onEasyRefill?: (
     entries: FiveStepEntry[],
@@ -2671,6 +2830,7 @@ export function FiveStepSession({
   useEffect(() => {
     if (!autoReadEnabled || !current || viewing) return;
     if (current.flow.currentStep !== "learn" || !current.flow.revealed) return;
+    if (classifyTask(current.item) || detectSkillChain(current.item)) return;
     const key = `${current.key}:learn`;
     if (spokenRef.current.has(key)) return;
     spokenRef.current.add(key);
@@ -2848,6 +3008,9 @@ export function FiveStepSession({
             }
           : {}),
         ...(step === "read" ? { read: null } : {}),
+        ...(step === "learn"
+          ? { taskMeta: null, taskErrors: [], taskSuggested: null, taskSpoke: false }
+          : {}),
       };
     });
   };
@@ -2857,6 +3020,7 @@ export function FiveStepSession({
     const step = current.flow.currentStep;
     if (step === "settle") return;
     if (step === "learn" && !current.flow.results.learn) {
+      if (classifyTask(current.item) || detectSkillChain(current.item)) return;
       if (!current.flow.revealed) return;
       const flow: FlowState = {
         ...current.flow,
@@ -2918,6 +3082,8 @@ export function FiveStepSession({
     updateCurrentFlow((flow) => ({ ...flow, currentStep: previous }));
   };
 
+  const [autoGradeFailedKey, setAutoGradeFailedKey] = useState<string | null>(null);
+  const autoGradeAttempted = useRef<string | null>(null);
   const grade = useMutation({
     mutationFn: async ({
       grade: chosen,
@@ -2933,12 +3099,28 @@ export function FiveStepSession({
         index,
         results,
       };
+      const mistakes = (["choose", "spell", "read", "write"] as const).filter(
+        (step) => (current.flow.results[step]?.mistakes ?? 0) > 0,
+      );
+      const readScore = current.flow.read?.score;
+      const spokeCorrect =
+        (readScore !== undefined && readScore >= 60) ||
+        current.flow.read?.selfRating === "good" ||
+        Boolean(current.flow.taskSpoke);
       const outcome = await onGrade(
         current,
         chosen,
         current.flow.sentence.trim(),
         current.flow.recallMs,
         current.flow.depth,
+        {
+          spokeCorrect,
+          mistakes: [...mistakes],
+          ...(current.flow.taskMeta ? { taskMeta: current.flow.taskMeta } : {}),
+          ...(current.flow.taskErrors?.length
+            ? { taskErrors: current.flow.taskErrors }
+            : {}),
+        },
       );
       return { outcome, chosen, shortcut };
     },
@@ -3033,8 +3215,33 @@ export function FiveStepSession({
       queryClient.invalidateQueries({ queryKey: ["courses"] });
       queryClient.invalidateQueries({ queryKey: ["course-detail"] });
     },
-    onError: (error) => setNotice(`评分保存失败：${error.message}`),
+    onError: (error) => {
+      setNotice(`评分保存失败：${error.message}，可点下方四格手动结算`);
+      if (current) setAutoGradeFailedKey(current.key);
+    },
   });
+
+  // 技能/任务条目自动结算：练习完成即按判分建议入账并自动下一条，
+  // 不让用户再做四格选择；失败停留结算页手动兜底，撤销仍在顶部。
+  const isTaskEntry = Boolean(
+    current && (classifyTask(current.item) || detectSkillChain(current.item)),
+  );
+  useEffect(() => {
+    if (!current || !isTaskEntry) return;
+    if (current.flow.currentStep !== "settle") return;
+    if (!current.flow.taskMeta || current.flow.completedGrade) return;
+    if (grade.isPending || autoGradeFailedKey === current.key) return;
+    if (autoGradeAttempted.current === current.key) return;
+    const key = current.key;
+    const chosen = suggestedGrade(current.flow, requiredSteps(current.item, current.flow.depth, true));
+    const t = window.setTimeout(() => {
+      if (autoGradeAttempted.current === key) return;
+      autoGradeAttempted.current = key;
+      grade.mutate({ grade: chosen });
+    }, 900);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current?.key, current?.flow.currentStep, current?.flow.taskMeta, isTaskEntry, grade.isPending, autoGradeFailedKey]);
 
   const undo = useMutation({
     mutationFn: (snap: HistorySnapshot) => api.undoGrade({ logId: snap.logId }),
@@ -3101,7 +3308,8 @@ export function FiveStepSession({
     >
       {current &&
         !viewing &&
-        (current.item.kind === "word" || current.item.kind === "custom") && (
+        (current.item.kind === "word" || current.item.kind === "custom") &&
+        !classifyTask(current.item) && !detectSkillChain(current.item) && (
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm font-medium text-[var(--dim)]">本词强度</span>
             <div className="grid grid-cols-3 gap-[2px] rounded-[10px] bg-[var(--fill)] p-[2px]" role="group" aria-label="本词学习深度">
@@ -3234,6 +3442,7 @@ export function FiveStepSession({
             忘了 {results.again} · 模糊 {results.hard} · 记得 {results.good} · 秒懂{" "}
             {results.easy}
           </p>
+          {doneExtra}
           <div className="mt-5 flex flex-wrap justify-center gap-2">
             <button
               type="button"
@@ -3307,16 +3516,14 @@ export function FiveStepSession({
   const stepResolved =
     currentStep !== "settle" &&
     Boolean(current?.flow.results[currentStep as StepKey]);
-  // 同词「忘了」重现时回看上一轮会直接露答案：测验步期间遮住回看内容。
+  // 同词重现时回看上一轮会露答案：学/读/选/拼/写全步遮盖，结算后才可回看。
   const viewingBlocked = Boolean(
     viewing &&
       current &&
       !done &&
       viewing.item.kind === current.item.kind &&
       viewing.item.id === current.item.id &&
-      (currentStep === "choose" ||
-        currentStep === "spell" ||
-        currentStep === "write"),
+      currentStep !== "settle",
   );
 
   return (
@@ -3333,7 +3540,7 @@ export function FiveStepSession({
         </p>
       )}
 
-      {!viewing && current && (
+      {!viewing && current && steps.length > 1 && (
         <div
           className="mt-2 grid gap-1"
           style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))` }}
@@ -3446,6 +3653,34 @@ export function FiveStepSession({
               </>
             )}
           </>
+        ) : currentStep === "learn" && current && (classifyTask(current.item) || detectSkillChain(current.item)) ? (
+          <TaskStep
+            entry={current}
+            type={(classifyTask(current.item) ?? detectSkillChain(current.item) ?? "generic") as TaskType}
+            onRedo={() => redoStep("learn")}
+            onComplete={(c) => {
+              updateCurrentFlow((flow) => ({
+                ...flow,
+                revealed: true,
+                sentence: c.sentence ?? flow.sentence,
+                taskMeta: c.meta,
+                taskErrors: c.errors,
+                taskSuggested: c.suggestedGrade ?? null,
+                taskSpoke: Boolean(c.spokeCorrect),
+                results: {
+                  ...flow.results,
+                  learn: {
+                    status: c.mistakes > 0 ? "wrong" : "correct",
+                    attempts: 1,
+                    mistakes: c.mistakes,
+                    penalty: c.penalty,
+                    detail: c.detail,
+                  },
+                },
+              }));
+              scheduleAdvance("learn", 700);
+            }}
+          />
         ) : currentStep === "learn" && current ? (
           <LearnStep
             entry={current}
@@ -3559,7 +3794,7 @@ export function FiveStepSession({
                 }))
               }
               rows={2}
-              maxLength={500}
+              {...FIELDS.gradeItem.sentence}
               placeholder="Type your sentence…"
               className="headword mt-1.5 w-full rounded-[16px] bg-[var(--fill)] p-3.5 text-[16px] outline-none focus:ring-2 focus:ring-[var(--accent)]/40"
             />
@@ -3583,7 +3818,7 @@ export function FiveStepSession({
                 }))
               }
               rows={2}
-              maxLength={500}
+              {...FIELDS.gradeItem.sentence}
               placeholder="Type your sentence…"
               className="headword mt-1.5 w-full rounded-[16px] bg-[var(--fill)] p-3.5 text-[16px] outline-none focus:ring-2 focus:ring-[var(--accent)]/40"
             />
@@ -3614,7 +3849,7 @@ export function FiveStepSession({
                     <span className="whitespace-nowrap text-[17px] font-bold leading-tight">
                       {label}
                     </span>
-                    <span className="whitespace-nowrap text-[12px] font-medium leading-tight opacity-80">
+                    <span className="whitespace-nowrap text-[12px] font-medium leading-tight">
                       {option === suggested ? "建议 · " : ""}
                       {(preview?.label ?? "").replace(/\s/g, "").replace("抽查", "")}
                     </span>
@@ -3622,11 +3857,15 @@ export function FiveStepSession({
                 );
               })}
             </div>
-            {grade.isPending && (
+            {grade.isPending ? (
               <p className="mt-3 text-center text-sm text-[var(--dim)]" aria-live="polite">
-                保存中…
+                自动入账中…
               </p>
-            )}
+            ) : current.flow.taskMeta && autoGradeFailedKey !== current.key ? (
+              <p className="mt-3 text-center text-sm text-[var(--dim)]" aria-live="polite">
+                已按练习结果自动结算，可点四格改判
+              </p>
+            ) : null}
           </div>
         ) : null}
       </article>
@@ -3653,7 +3892,14 @@ export function FiveStepSession({
                 <SkipForward size={15} /> 跳过
               </button>
             )}
-            {currentStep === "learn" ? (
+            {currentStep === "learn" && (classifyTask(current.item) || detectSkillChain(current.item)) && !current.flow.results.learn ? (
+              <span
+                className="flex min-h-12 flex-1 items-center justify-center rounded-[14px] bg-[var(--fill)] px-5 py-2.5 font-semibold text-[var(--dim)]"
+                aria-label="完成上面的练习后自动结算"
+              >
+                完成练习后自动结算
+              </span>
+            ) : currentStep === "learn" ? (
               <button
                 type="button"
                 disabled={grade.isPending}

@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import {
 CEFR_LEVELS,
@@ -21,7 +21,6 @@ chunkDetail,
 chunkHeadVerb,
 chunkOut,
 confidenceOf,
-dailyAllowance,
 dayStartUtc,
 displayChunkMeanings,
 dueBeforeFor,
@@ -62,11 +61,22 @@ wordDetail
 import {
 BUILTIN_COURSES,
 courseRefs,
+describeBaseRule,
+evaluateBaseRule,
+normalizeBaseRule,
+parseBaseRule,
+isReferenceRef,
 courseSummary,
+derivedProfile,
 ensureBuiltinCourses,
 getCourseRow,
+appendImportToCourse,
 importCommit,
 importPreview,
+courseBaseRepairPlan,
+repairCourseBaseRefs,
+undoCourseBaseRepair,
+isLearnedRef,
 loadProgressMaps,
 progressOf,
 resolveRefDisplay,
@@ -75,12 +85,137 @@ type CourseRef,
 type CourseRow,
 type CourseSummary,
 } from "./courses";
+import { ARTICLES } from "./articles";
+import {
+BACKUP_VERSION,
+RESET_CLEAR_TABLES,
+cleanupStaleSessions,
+collectBackup,
+latestBackupSnapshot,
+previewBackup,
+restoreBackup,
+undoRestore,
+} from "./backup";
+import { importPresetCourses as importPresetCoursesCore } from "./preset-courses";
+import { importBookCourses as importBookCoursesCore } from "./book-courses";
+import { importRootsCourse as importRootsCourseCore } from "./roots-course";
+import { rootForWord } from "./roots-data";
+import {
+ARCHIVED_COURSE_MAP,
+confusablePracticeItems,
+normalizeReferenceKind,
+referencePracticeItems,
+referencePracticeState,
+referenceTable,
+restructureCourses as restructureCoursesCore,
+type ReferenceKind,
+} from "./restructure";
+import { COURSE_TYPE_LOAD, isReferenceItemType, reconcileCourseClassification, reconcileItemClassification, type CourseType } from "./item-types";
+import { sanitizePayload, type ImportCourseType } from "./typed-import";
+import { rebuildSkillCourses as rebuildSkillCoursesCore } from "./skill-courses";
+import { clearCourseTombstones, recordCourseTombstone } from "./tombstones";
+import {
+ERROR_TYPE_LABELS,
+itemTitleCorrect,
+lemmaCandidates,
+markActive,
+recordError,
+scanActiveFromText,
+textUsesItem,
+tokenize,
+} from "./p0";
+import {
+SKILL_CHAINS,
+chainForErrorType,
+chainForTaskType,
+scaffoldLevel,
+} from "./skill-flow";
 
 
 // ---------- 统一评分通道（地基）：四类条目共用调度/日志/撤销 ----------
-// gradeWord/gradeChunk/gradePattern 是薄封装；课程学习与自定义词条
-// 直接走 gradeItem。所有结果写同一生熟模型 + review_log，一本账。
+// 旧分类型评分/队列动作已下线（治理批）；课程学习与自定义词条
+// 统一走 gradeItem，队列统一走 getCourseQueue。所有结果写同一生熟模型 + review_log，一本账。
 export type GradeKind = "word" | "chunk" | "pattern" | "custom";
+
+// ---------- 撤销副作用日记（批1 P0 账本） ----------
+// prev_state_json v2：{__undoV:2, progress, side}。side 只记本次评分
+// 真正改动的错误日志/主动标记/造句/任务产出与被清草稿，撤销时逐项
+// 回到评分前；旧格式（裸 progress / null）继续兼容，只回滚进度。
+interface UndoSideState {
+  sentence: Record<string, unknown> | null;
+  active: Record<string, unknown>[];
+  errors: Record<string, unknown>[];
+  drafts: Record<string, unknown>[];
+  doneIds: number[];
+}
+async function captureUndoSide(ctx: Ctx, kind: GradeKind, itemId: string): Promise<UndoSideState> {
+  const db = ctx.db<typeof schema>();
+  const [sentence] = await db.select().from(schema.userSentences)
+    .where(and(eq(schema.userSentences.kind, kind), eq(schema.userSentences.itemId, itemId)));
+  const active = await db.select().from(schema.activeMarks);
+  const errors = await db.select().from(schema.errorLog)
+    .where(and(eq(schema.errorLog.kind, kind), eq(schema.errorLog.itemId, itemId)));
+  const outputs = await db.select().from(schema.taskOutputs)
+    .where(eq(schema.taskOutputs.itemId, itemId));
+  return {
+    sentence: (sentence as unknown as Record<string, unknown>) ?? null,
+    active: active as unknown as Record<string, unknown>[],
+    errors: errors as unknown as Record<string, unknown>[],
+    drafts: outputs.filter((o) => o.status === "draft") as unknown as Record<string, unknown>[],
+    doneIds: outputs.filter((o) => o.status === "done").map((o) => o.id),
+  };
+}
+async function finishUndoJournal(
+  ctx: Ctx, logId: number, kind: GradeKind, itemId: string,
+  progress: unknown, before: UndoSideState,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const after = await captureUndoSide(ctx, kind, itemId);
+  const keyOf = (r: Record<string, unknown>) => `${r.kind}:${r.itemId}`;
+  const beforeActive = new Map(before.active.map((r) => [keyOf(r), r]));
+  const activeChanges = after.active
+    .filter((r) => JSON.stringify(beforeActive.get(keyOf(r)) ?? null) !== JSON.stringify(r))
+    .map((r) => ({ kind: r.kind, itemId: r.itemId, prev: beforeActive.get(keyOf(r)) ?? null }));
+  const beforeErrors = new Map(before.errors.map((r) => [r.id as number, r]));
+  const errorChanges = after.errors
+    .filter((r) => JSON.stringify(beforeErrors.get(r.id as number) ?? null) !== JSON.stringify(r))
+    .map((r) => ({ id: r.id, prev: beforeErrors.get(r.id as number) ?? null }));
+  const side = {
+    sentencePrev: before.sentence,
+    sentenceChanged: JSON.stringify(before.sentence) !== JSON.stringify(after.sentence),
+    activeChanges,
+    errorChanges,
+    draftPrev: before.drafts,
+    doneIds: after.doneIds.filter((id) => !before.doneIds.includes(id)),
+  };
+  await db.update(schema.reviewLog)
+    .set({ prevStateJson: JSON.stringify({ __undoV: 2, progress: progress ?? null, side }) })
+    .where(eq(schema.reviewLog.id, logId));
+}
+
+/** 到期 custom 行（批1 口径统一）：只算仍存在且非查阅型（rule/root）的条目。 */
+async function dueCustomProgress(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const items = await db.select().from(schema.customItems);
+  const eligible = new Set(items.filter((i) => !isReferenceItemType(i.itemType)).map((i) => i.id));
+  return (await db.select().from(schema.customProgress)).filter((r) => eligible.has(r.customId));
+}
+
+/** 会话失效（批3）：删课/重建/删条目清对应会话，不留脱钩快照。 */
+async function clearCourseSessions(ctx: Ctx, courseIds: string[], itemKeys: string[] = []): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.sessionState);
+  let cleared = 0;
+  for (const row of rows) {
+    const hitCourse = courseIds.some((id) => row.key.includes(id) || row.stateJson.includes(`"courseId":"${id}"`) || row.stateJson.includes(`"courseId": "${id}"`));
+    const hitItem = itemKeys.some((k) => row.stateJson.includes(k));
+    if (hitCourse || hitItem) {
+      await db.delete(schema.sessionState).where(eq(schema.sessionState.key, row.key));
+      cleared += 1;
+    }
+  }
+  return cleared;
+}
 
 async function gradeItemCore(
   ctx: Ctx,
@@ -93,6 +228,18 @@ async function gradeItemCore(
     responseMs?: number;
     sentence?: string;
     requeue?: boolean;
+    spokeCorrect?: boolean;
+    mistakes?: string[];
+    // 第 3 批任务课真练习：产出元数据 + 逐题错误明细（规则编号/辨析），
+    // 结算仍走本通道一本账，产出另记 task_outputs 供周复盘计数。
+    taskMeta?: {
+      type: "shadowing" | "speaking" | "writing" | "phonics" | "confusable" | "longSentence" | "listening" | "generic" | "morphology" | "sentence" | "passage" | "dialogue" | "reading" | "syntax" | "function" | "connectors";
+      seconds?: number;
+      words?: number;
+      sentences?: number;
+      checklist?: string[];
+    };
+    taskErrors?: { errorType: string; wrongText: string; correctText: string }[];
     localDate: string;
     tzOffsetMinutes?: number;
   },
@@ -101,25 +248,37 @@ async function gradeItemCore(
   const { wordById, chunkById, patternById } = await dataset();
   let cefr: string | undefined;
   let wordDepth: "D1" | "D2" | "D3" = "D2";
+  let itemTitle = args.id;
+  let itemCorrect = args.id;
+  let customItemType: string | null = null;
   if (args.kind === "word") {
     const word = wordById.get(Number(args.id));
     if (!word) throw new Error("词库中没有这个词");
     cefr = word.cefr;
     wordDepth = defaultDepth(word.valueScore);
+    itemTitle = word.word;
+    itemCorrect = `${word.word} · ${word.meaningsZh}`;
   } else if (args.kind === "chunk") {
     const chunk = chunkById.get(args.id);
     if (!chunk) throw new Error("词块库中没有这一条");
     cefr = chunk.cefr;
+    itemTitle = chunk.chunk;
+    itemCorrect = `${chunk.chunk} · ${chunk.meaningsZh}`;
   } else if (args.kind === "pattern") {
     const pattern = patternById.get(args.id);
     if (!pattern) throw new Error("句型库中没有这一条");
     cefr = pattern.cefr;
+    itemTitle = pattern.pattern;
+    itemCorrect = `${pattern.pattern} · ${pattern.meaningsZh}`;
   } else {
     const rows = await db
       .select()
       .from(schema.customItems)
       .where(eq(schema.customItems.id, args.id));
     if (!rows[0]) throw new Error("自定义词条不存在");
+    itemTitle = rows[0].word;
+    itemCorrect = `${rows[0].word} · ${rows[0].meaningsZh}`;
+    customItemType = rows[0].itemType;
   }
   const prevRows =
     args.kind === "word"
@@ -130,21 +289,25 @@ async function gradeItemCore(
           ? await db.select().from(schema.patternProgress).where(eq(schema.patternProgress.patternId, args.id))
           : await db.select().from(schema.customProgress).where(eq(schema.customProgress.customId, args.id));
   const prev = prevRows[0] as AnyProgressRow | undefined;
+  const undoBefore = await captureUndoSide(ctx, args.kind, args.id);
   const now = new Date();
   const srs = applyGrade(srsStateOf(prev), args.grade, now, args.responseMs ?? null, cefr);
   const correct = args.grade === "again" ? 0 : 1;
+  // 短文/对话按完成度记账，不强塞四级 SRS 到期（方案第三批）。
+  const noSrs = customItemType === "passage" || customItemType === "dialogue";
+  const noSrsPassed = noSrs && (args.grade === "good" || args.grade === "easy");
   const common = {
-    status: srs.status,
+    status: noSrs ? (noSrsPassed ? ("mastered" as const) : prev?.status === "mastered" ? ("mastered" as const) : ("learning" as const)) : srs.status,
     ease: srs.ease,
-    intervalDays: srs.intervalDays,
+    intervalDays: noSrs ? (prev?.intervalDays ?? 0) : srs.intervalDays,
     reps: srs.reps,
     lapses: srs.lapses,
     correctCount: (prev?.correctCount ?? 0) + correct,
     wrongCount: (prev?.wrongCount ?? 0) + (1 - correct),
     starred: prev?.starred ?? 0,
-    familiarity: familiarityForGrade(args.grade),
-    confidence: srs.confidence,
-    dueAt: srs.dueAt,
+    familiarity: noSrs ? (noSrsPassed ? ("known" as const) : prev?.familiarity === "known" && prev?.status === "mastered" ? ("known" as const) : ("new" as const)) : familiarityForGrade(args.grade),
+    confidence: noSrs ? (noSrsPassed ? (prev?.confidence ?? ("midHigh" as const)) : ("midLow" as const)) : srs.confidence,
+    dueAt: noSrs ? null : srs.dueAt,
     scheduleVersion: 1,
     firstLearnedAt: prev?.firstLearnedAt ?? now,
     lastReviewedAt: now,
@@ -186,9 +349,9 @@ async function gradeItemCore(
       correct,
       responseMs: args.responseMs ?? null,
       prevIntervalDays: prev?.intervalDays ?? 0,
-      intervalDays: srs.intervalDays,
+      intervalDays: noSrs ? (prev?.intervalDays ?? 0) : srs.intervalDays,
       prevConfidence: confidenceOf(prev),
-      confidence: srs.confidence,
+      confidence: noSrs ? (prev?.confidence ?? "midHigh") : srs.confidence,
       prevStateJson: JSON.stringify(prev ?? null),
       eventType: gradeEventType(
         prev,
@@ -200,10 +363,78 @@ async function gradeItemCore(
     })
     .returning({ id: schema.reviewLog.id });
   await saveSentence(ctx, args.kind, args.id, args.sentence);
+  // P0 主动词：造句用过 / 跟读说对自动点亮；步内错误与「忘了」汇入错误日志。
+  if (args.sentence?.trim() && textUsesItem(args.sentence, itemTitle)) {
+    await markActive(ctx, args.kind, args.id, "sentence");
+  }
+  if (args.spokeCorrect) await markActive(ctx, args.kind, args.id, "speaking");
+  // 任务产出自由文本（写作/通用/口语转写）扫描已学词点亮主动，与复述同口径。
+  if (
+    args.sentence?.trim() &&
+    args.taskMeta &&
+    ["writing", "generic", "speaking", "passage", "dialogue", "sentence", "reading", "syntax", "function", "connectors"].includes(args.taskMeta.type)
+  ) {
+    await scanActiveFromText(
+      ctx,
+      args.sentence,
+      args.taskMeta.type === "speaking" || args.taskMeta.type === "dialogue"
+        ? "speaking"
+        : "writing",
+    );
+  }
+  // 任务产出落账 + 清草稿（草稿只在未结算时存在）。
+  if (args.taskMeta) {
+    const now2 = new Date();
+    await db.insert(schema.taskOutputs).values({
+      itemId: args.id,
+      taskType: args.taskMeta.type,
+      status: "done",
+      text: (args.sentence ?? "").slice(0, 4000),
+      words: args.taskMeta.words ?? 0,
+      sentences: args.taskMeta.sentences ?? 0,
+      seconds: args.taskMeta.seconds ?? 0,
+      checklistJson: JSON.stringify(args.taskMeta.checklist ?? []),
+      localDate: args.localDate,
+      createdAt: now2,
+      updatedAt: now2,
+    });
+    await db
+      .delete(schema.taskOutputs)
+      .where(
+        and(
+          eq(schema.taskOutputs.itemId, args.id),
+          eq(schema.taskOutputs.status, "draft"),
+        ),
+      );
+  }
+  for (const e of args.taskErrors ?? []) {
+    await recordError(ctx, {
+      kind: args.kind, itemId: args.id, title: itemTitle,
+      correctText: e.correctText, errorType: e.errorType,
+      sourceMode: args.mode, localDate: args.localDate,
+      wrongText: e.wrongText,
+    });
+  }
+  const mistakeTypes = [...new Set(args.mistakes ?? [])];
+  for (const t of mistakeTypes) {
+    await recordError(ctx, {
+      kind: args.kind, itemId: args.id, title: itemTitle, correctText: itemCorrect,
+      errorType: t, sourceMode: args.mode, localDate: args.localDate,
+      wrongText: `${ERROR_TYPE_LABELS[t] ?? t}出错`,
+    });
+  }
+  if (args.grade === "again" && mistakeTypes.length === 0) {
+    await recordError(ctx, {
+      kind: args.kind, itemId: args.id, title: itemTitle, correctText: itemCorrect,
+      errorType: "again", sourceMode: args.mode, localDate: args.localDate,
+      wrongText: "结算忘了",
+    });
+  }
+  if (log?.id) await finishUndoJournal(ctx, log.id, args.kind, args.id, prev ?? null, undoBefore);
   ctx.invalidateQueries();
   return {
     progress: progressOut(saved) as z.infer<typeof progressShape>,
-    nextLabel: intervalLabel(srs.intervalDays),
+    nextLabel: noSrs ? "已完成" : intervalLabel(srs.intervalDays),
     logId: log?.id ?? 0,
     gradePreviews: gradePreviews(srsStateOf(saved), cefr),
   };
@@ -261,6 +492,80 @@ const courseOutShape = z.object({
     pattern: z.number(),
     custom: z.number(),
   }),
+  // 查阅条目数（rule/root）：不进 total/percent/每日量。
+  reference: z.number(),
+  // 已归档旧课的内容去向（重构映射）；非归档旧课为 null。
+  archivedInto: z.string().nullable(),
+  courseType: z.string(),
+  courseRole: z.string(),
+  skillChain: z.string().nullable(),
+  loadCoefficient: z.number(),
+  // 来源二分（迁移 0026）：builtin/rule/snapshot/material/wordlist；
+  // isRule 时条目按筛选条件动态生成，ruleSummary 明示组课条件。
+  sourceKind: z.string(),
+  isRule: z.boolean(),
+  ruleSummary: z.string().nullable(),
+});
+
+
+// 底座组课筛选条件（规则课存 courses.rule_json，快照课生成时用）。
+const basePickedSchema = z.object({
+  kind: z.enum(["word", "chunk", "pattern"]),
+  itemId: z.string().min(1).max(80),
+});
+const baseRuleSchema = z.object({
+  version: z.literal(1).default(1),
+  useFilter: z.boolean().default(true),
+  kinds: z.array(z.enum(["word", "chunk", "pattern"])).min(1).max(3),
+  cefr: z.array(z.string().max(4)).max(6).default([]),
+  topics: z.array(z.string().max(30)).max(19).default([]),
+  categories: z.array(z.string().max(30)).max(40).default([]),
+  goals: z.array(z.string().max(10)).max(4).default([]),
+  minValue: z.number().min(0).max(18).default(0),
+  status: z
+    .enum(["all", "unlearned", "learned", "newBook", "wrong"])
+    .default("all"),
+  query: z.string().max(80).default(""),
+  picked: z.array(basePickedSchema).max(2000).default([]),
+  excluded: z.array(basePickedSchema).max(2000).default([]),
+  unitSize: z.number().int().min(5).max(100).default(20),
+  limit: z.number().int().min(0).max(12000).default(0),
+});
+
+// 导入逐条决策（新建导入与导入追加共用同一 schema）。
+const importDecisionSchema = z.object({
+  term: z.string().min(1).max(500),
+  meaning: z.string().max(2000).default(""),
+  unitTitle: z.string().max(120).default(""),
+  action: z.enum(["auto", "skip", "custom", "match"]),
+  matchKind: z.string().max(20).optional(),
+  matchId: z.string().max(80).optional(),
+  ipaUk: z.string().max(80).optional(),
+  ipaUs: z.string().max(80).optional(),
+  exampleEn: z.string().max(2000).optional(),
+  exampleZh: z.string().max(2000).optional(),
+  note: z.string().max(2000).optional(),
+  itemType: z
+    .enum(["word", "rule", "task", "frame", "root", "sentence", "passage", "dialogue"])
+    .optional(),
+  taskType: z
+    .enum(["shadowing", "speaking", "writing", "phonics", "confusable", "longSentence", "listening", "generic", "morphology", "sentence", "passage", "dialogue", "reading", "syntax", "function", "connectors"])
+    .nullable()
+    .optional(),
+  skillChain: z
+    .enum(["reading", "listening", "speaking", "writing", "syntax", "function", "connectors", "generic"])
+    .nullable()
+    .optional(),
+  payloadJson: z.string().max(30000).nullable().optional(),
+});
+const importReportShape = z.object({
+  total: z.number(),
+  imported: z.number(),
+  matched: z.number(),
+  createdCustom: z.number(),
+  reusedCustom: z.number(),
+  skipped: z.number(),
+  units: z.number(),
 });
 
 function courseOut(course: CourseRow, summary: CourseSummary) {
@@ -279,7 +584,28 @@ function courseOut(course: CourseRow, summary: CourseSummary) {
     archived: course.archived !== 0,
     active: course.active !== 0,
     ...summary,
+    archivedInto:
+      course.archived !== 0 ? (ARCHIVED_COURSE_MAP[course.name] ?? null) : null,
+    courseType: course.courseType,
+    courseRole: course.courseRole,
+    skillChain: course.skillChain ?? null,
+    loadCoefficient: COURSE_TYPE_LOAD[course.courseType as CourseType] ?? 1,
+    sourceKind: course.sourceKind ?? "snapshot",
+    isRule: Boolean(parseBaseRule(course.ruleJson)),
+    ruleSummary: (() => {
+      const rule = parseBaseRule(course.ruleJson);
+      return rule ? describeBaseRule(rule) : null;
+    })(),
   };
+}
+
+/** 规则课条目动态生成：手动增删/追加/改单元名前先转快照。 */
+function assertNotRuleCourse(course: CourseRow) {
+  if (parseBaseRule(course.ruleJson)) {
+    throw new Error(
+      "规则课按筛选条件动态生成，条目不可手动增删；先在课程设置转快照，或从底座新建一门组课",
+    );
+  }
 }
 
 // ---------- 音素详情卡 / 互动音标表（内容批，只读） ----------
@@ -355,6 +681,504 @@ const phonemeExampleShape = z.object({
   learned: z.boolean(),
 });
 
+
+// ---------- P0：分级短文 + 错误日志周复盘 + 主动词 ----------
+const FUNCTION_WORDS = new Set("the a an and or but if then else when while of at by for with about into through after over between out against during without before under around among i you he she it we they me him her us them my your his its our their this that these those am is are was were be been being have has had do does did will would shall should can could may might must not no yes so as than too very just also to in on from up down off into onto upon per via within without across behind beyond plus except but what who whom whose which where why how all any both each few more most other some such only own same then once here there again further now one two first mei tom anna chen li na sara priya mr mrs wang".split(" "));
+
+async function learnedWordNames(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const { wordById } = await dataset();
+  const wp = await db.select().from(schema.wordProgress);
+  const names = new Set<string>();
+  for (const p of wp) {
+    if (p.reps > 0 || p.familiarity === "known") {
+      const w = wordById.get(p.wordId);
+      if (w) names.add(w.word.toLowerCase());
+    }
+  }
+  return names;
+}
+
+function articleCoverage(article: (typeof ARTICLES)[number], learned: Set<string>) {
+  let total = 0;
+  let known = 0;
+  const unknown = new Map<string, number>();
+  for (const [en] of article.sentences) {
+    for (const tok of tokenize(en)) {
+      // 已认识只算实词：功能词与人名不进分母、不冒充已学。
+      if (FUNCTION_WORDS.has(tok)) continue;
+      total += 1;
+      const cands = lemmaCandidates(tok);
+      if (cands.some((c) => learned.has(c))) known += 1;
+      else unknown.set(tok, (unknown.get(tok) ?? 0) + 1);
+    }
+  }
+  return {
+    wordCount: article.sentences.reduce((a, [en]) => a + tokenize(en).length, 0),
+    knownPct: total ? Math.round((known / total) * 100) : 0,
+    unknownTop: [...unknown.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([w]) => w),
+  };
+}
+
+function weekStartOf(dateStr: string): string {
+  const d = new Date(`${dateStr}T00:00:00Z`);
+  const dow = (d.getUTCDay() + 6) % 7; // 周一=0
+  return shiftDate(dateStr, -dow);
+}
+
+interface WeekStats {
+  weekStart: string; weekEnd: string; activeDays: number;
+  newWordAccuracy: number | null; accuracy: number | null;
+  hardCount: number; hardRate: number | null; answeredCount: number;
+  readingMinutes: number; readingCount: number; listeningMinutes: number;
+  speakingCount: number; writingCount: number; retention: number | null;
+  light: string; suggestion: string; suggestedDaily: number | null;
+}
+
+async function computeWeek(ctx: Ctx, weekStart: string, today: string, currentDaily: number | null): Promise<WeekStats> {
+  const db = ctx.db<typeof schema>();
+  const weekEnd = shiftDate(weekStart, 6);
+  const inWeek = (d: string) => d >= weekStart && d <= weekEnd;
+  const log = (await db.select().from(schema.reviewLog)).filter((r) => inWeek(r.localDate));
+  const reading = (await db.select().from(schema.readingRecords)).filter((r) => inWeek(r.localDate));
+  const activeDates = new Set<string>([
+    ...log.filter((r) => r.mode !== "manual" && r.mode !== "diagnostic" && r.eventType !== "manual").map((r) => r.localDate),
+    ...reading.map((r) => r.localDate),
+  ]);
+  // 模糊（hard）不计答对（批2），单列 hardCount/hardRate。
+  const rate = (rows: typeof log) => rows.length ? Math.round((rows.filter((r) => r.grade === "good" || r.grade === "easy").length / rows.length) * 100) : null;
+  const firstRows = log.filter((r) => r.eventType === "first");
+  const accRows = log.filter((r) => ["first", "check", "quiz"].includes(r.eventType ?? "") && r.mode !== "reading");
+  const checkRows = log.filter((r) => r.eventType === "check");
+  const accuracy = rate(accRows);
+  const quizCount = (t: string) => log.filter((r) => r.mode === `quiz:${t}`).length;
+  const sentences = await db.select().from(schema.userSentences);
+  const sentenceCount = sentences.filter((s) => inWeek(s.updatedAt.toISOString().slice(0, 10))).length;
+  // 任务课产出（第 3 批）：口语次数、写作句数（产出句数，userSentences
+  // 已按每条目 1 句计入 sentenceCount，这里只补多出的句数避免重复）、
+  // 听力分钟（听力任务 + 影子跟读计时）。
+  const taskDone = (await db.select().from(schema.taskOutputs))
+    .filter((r) => r.status === "done" && inWeek(r.localDate));
+  const taskSpeaking = taskDone.filter(
+    (r) => r.taskType === "speaking" || r.taskType === "dialogue",
+  ).length;
+  // 短文不双记：同日同篇已有 reading_records 时，任务产出不再重复计篇数/分钟。
+  const readingKeys = new Set(reading.map((r) => `${r.articleId}:${r.localDate}`));
+  const taskPassage = taskDone.filter((r) => r.taskType === "passage" &&
+    !(r.itemId.startsWith("passage-article-") && readingKeys.has(`${r.itemId.slice("passage-article-".length)}:${r.localDate}`)));
+  const taskPassageMinutes = taskPassage.reduce((a, r) => a + r.seconds / 60, 0);
+  const taskWritingExtra = taskDone
+    .filter((r) => r.taskType === "writing" || r.taskType === "generic")
+    .reduce((a, r) => a + Math.max(0, r.sentences - 1), 0);
+  const taskListeningMinutes = taskDone
+    .filter(
+      (r) =>
+        r.taskType === "listening" ||
+        r.taskType === "shadowing" ||
+        r.taskType === "dialogue" ||
+        r.taskType === "sentence",
+    )
+    .reduce((a, r) => a + r.seconds / 60, 0);
+  let retellBoxes = 0;
+  let voiceRetell = 0;
+  for (const r of reading) {
+    voiceRetell += r.voiceRetell;
+    try {
+      const obj = JSON.parse(r.retellJson) as Record<string, string>;
+      retellBoxes += Object.values(obj).filter((v) => typeof v === "string" && v.trim()).length;
+    } catch { /* 旧记录忽略 */ }
+  }
+  const isCurrent = weekStart === weekStartOf(today);
+  let noLearn3 = false;
+  if (isCurrent) {
+    const allLog = await db.select().from(schema.reviewLog);
+    const allReading = await db.select().from(schema.readingRecords);
+    const dates = new Set([...allLog.map((r) => r.localDate), ...allReading.map((r) => r.localDate)]);
+    noLearn3 = [0, 1, 2].every((i) => !dates.has(shiftDate(today, -i))) && dates.size > 0;
+  }
+  // 红黄绿只认正确率（与连续未学）：只有阅读等活动、没有答题数据时
+  // 不判灯、不减量，避免无证据误减。
+  let light = "none";
+  if (noLearn3 || (accuracy !== null && accuracy < 70)) light = "red";
+  else if (accuracy !== null && accuracy >= 85) light = "green";
+  else if (accuracy !== null) light = "yellow";
+  let suggestion = "保持当前每日量";
+  let suggestedDaily: number | null = null;
+  if (currentDaily !== null && currentDaily > 0) {
+    if (light === "red") { suggestion = "暂停新词 2–3 天，只复习到期"; suggestedDaily = 0; }
+    else if (light === "yellow") { suggestion = "减新词 30%，或材料降半级，先稳住正确率"; suggestedDaily = Math.max(1, Math.ceil(currentDaily * 0.7)); }
+    else if (light === "green") { suggestion = "状态很好，保持当前每日量，可微增或读挑战级短文"; }
+    else { suggestion = "数据还少，先学起来，下周再判定"; }
+  }
+  return {
+    weekStart, weekEnd, activeDays: activeDates.size,
+    newWordAccuracy: rate(firstRows), accuracy,
+    hardCount: accRows.filter((r) => r.grade === "hard").length,
+    hardRate: accRows.length ? Math.round((accRows.filter((r) => r.grade === "hard").length / accRows.length) * 100) : null,
+    answeredCount: accRows.length,
+    readingMinutes: Math.round((reading.reduce((a, r) => a + r.minutes, 0) + taskPassageMinutes) * 10) / 10,
+    readingCount: reading.length + taskPassage.length,
+    listeningMinutes: Math.round(((quizCount("listening") + quizCount("dictation") + quizCount("listen")) * 0.5 + taskListeningMinutes) * 10) / 10,
+    speakingCount: quizCount("speaking") + voiceRetell + taskSpeaking,
+    writingCount: quizCount("writing") + sentenceCount + retellBoxes + taskWritingExtra,
+    retention: checkRows.length ? Math.round((checkRows.filter((r) => r.grade === "good" || r.grade === "easy").length / checkRows.length) * 100) : null,
+    light, suggestion, suggestedDaily,
+  };
+}
+
+const weekShape = z.object({
+  weekStart: z.string(), weekEnd: z.string(), activeDays: z.number(),
+  newWordAccuracy: z.number().nullable(), accuracy: z.number().nullable(),
+  hardCount: z.number(), hardRate: z.number().nullable(), answeredCount: z.number(),
+  readingMinutes: z.number(), readingCount: z.number(), listeningMinutes: z.number(),
+  speakingCount: z.number(), writingCount: z.number(), retention: z.number().nullable(),
+  light: z.string(), suggestion: z.string(), suggestedDaily: z.number().nullable(),
+});
+
+
+
+// ---------- 第 4 批：阶段评估 / 负荷联动 / 徽章 / 拼读生词 ----------
+// 阶段评估复用诊断抽样池（diagnosticWordIds/ChunkIds + 句型库），
+// 只读抽样、服务端判分，绝不写进度/排期（一本账只多一条活动日志）。
+// 负荷联动只调「今日新词数」，不改课程每日量：复习日 0、到期过载
+// 按阈值下调，今日覆盖一键恢复原量；与周复盘红黄绿同一方向
+// （黄减 30%/红暂停是改每日量，本联动是当日临时量，不冲突叠加改账）。
+
+function hashSeedText(text: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function seededShuffle<T>(values: T[], seedText: string): T[] {
+  const arr = [...values];
+  let seed = hashSeedText(seedText) || 1;
+  const rand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(rand() * (i + 1));
+    const tmp = arr[i] as T;
+    arr[i] = arr[j] as T;
+    arr[j] = tmp;
+  }
+  return arr;
+}
+
+/** 累计有效学习天数：有真实学习活动（非手动/诊断）的不同日期数。 */
+async function activeLearningDays(ctx: Ctx): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const log = await db
+    .select({ localDate: schema.reviewLog.localDate, mode: schema.reviewLog.mode, eventType: schema.reviewLog.eventType })
+    .from(schema.reviewLog);
+  const reading = await db
+    .select({ localDate: schema.readingRecords.localDate })
+    .from(schema.readingRecords);
+  const dates = new Set<string>();
+  for (const r of log) {
+    if (r.mode === "manual" || r.mode === "diagnostic" || r.eventType === "manual" || r.eventType === "diagnostic") continue;
+    dates.add(r.localDate);
+  }
+  for (const r of reading) dates.add(r.localDate);
+  return dates.size;
+}
+
+const ASSESSMENT_MILESTONES = [30, 60, 90] as const;
+
+interface AssessmentQuestion {
+  id: string;
+  section: "word" | "chunk" | "pattern" | "listening";
+  sectionLabel: string;
+  prompt: string;
+  promptSub: string;
+  speakText: string;
+  options: string[];
+  answer: string;
+  cefr: string;
+}
+
+const firstMeaning = (raw: string) => (raw.split("|")[0] ?? raw).trim();
+
+async function buildAssessmentQuestions(seed: string): Promise<AssessmentQuestion[]> {
+  const { words, wordById, chunkById, patterns, diagnosticWordIds, diagnosticChunkIds } =
+    await dataset();
+  const questions: AssessmentQuestion[] = [];
+  const diagWords = diagnosticWordIds
+    .map((id) => wordById.get(id))
+    .filter((w): w is Word => Boolean(w));
+  // 单词 12：每 CEFR 层抽 2（诊断池分层），看英文选中文。
+  for (const cefr of CEFR_LEVELS) {
+    const pool = diagWords.filter((w) => w.cefr === cefr);
+    const picked = seededShuffle(pool, `${seed}:word:${cefr}`).slice(0, 2);
+    for (const w of picked) {
+      const answer = firstMeaning(w.meaningsZh);
+      const distractors = seededShuffle(
+        pool.filter((o) => o.id !== w.id && firstMeaning(o.meaningsZh) !== answer),
+        `${seed}:word-opt:${w.id}`,
+      )
+        .slice(0, 3)
+        .map((o) => firstMeaning(o.meaningsZh));
+      questions.push({
+        id: `word:${w.id}`,
+        section: "word",
+        sectionLabel: "单词",
+        prompt: w.word,
+        promptSub: `${w.cefr} · 选正确释义`,
+        speakText: "",
+        options: seededShuffle([answer, ...distractors], `${seed}:word-shuffle:${w.id}`),
+        answer,
+        cefr: w.cefr,
+      });
+    }
+  }
+  // 词块 6：诊断词块池抽样，看词块选释义。
+  const diagChunks = diagnosticChunkIds
+    .map((id) => chunkById.get(id))
+    .filter((c): c is Chunk => Boolean(c));
+  for (const c of seededShuffle(diagChunks, `${seed}:chunk`).slice(0, 6)) {
+    const answer = firstMeaning(displayChunkMeanings(c.meaningsZh));
+    const distractors = seededShuffle(
+      diagChunks.filter((o) => o.id !== c.id && firstMeaning(displayChunkMeanings(o.meaningsZh)) !== answer),
+      `${seed}:chunk-opt:${c.id}`,
+    )
+      .slice(0, 3)
+      .map((o) => firstMeaning(displayChunkMeanings(o.meaningsZh)));
+    questions.push({
+      id: `chunk:${c.id}`,
+      section: "chunk",
+      sectionLabel: "词块",
+      prompt: c.chunk,
+      promptSub: `${c.cefr} · 选正确释义`,
+      speakText: "",
+      options: seededShuffle([answer, ...distractors], `${seed}:chunk-shuffle:${c.id}`),
+      answer,
+      cefr: c.cefr,
+    });
+  }
+  // 句型 6：搭配/语法各 3，看框架选释义。
+  for (const group of ["搭配句型", "语法句型"] as const) {
+    const pool = patterns.filter((p) => p.group === group);
+    for (const pat of seededShuffle(pool, `${seed}:pattern:${group}`).slice(0, 3)) {
+      const answer = firstMeaning(displayChunkMeanings(pat.meaningsZh));
+      const distractors = seededShuffle(
+        pool.filter((o) => o.id !== pat.id && firstMeaning(displayChunkMeanings(o.meaningsZh)) !== answer),
+        `${seed}:pattern-opt:${pat.id}`,
+      )
+        .slice(0, 3)
+        .map((o) => firstMeaning(displayChunkMeanings(o.meaningsZh)));
+      questions.push({
+        id: `pattern:${pat.id}`,
+        section: "pattern",
+        sectionLabel: "句型",
+        prompt: pat.pattern,
+        promptSub: `${group} · ${pat.cefr} · 选正确释义`,
+        speakText: "",
+        options: seededShuffle([answer, ...distractors], `${seed}:pattern-shuffle:${pat.id}`),
+        answer,
+        cefr: pat.cefr,
+      });
+    }
+  }
+  // 听力 6：听发音选释义（词形不下发到题干，speakText 供 TTS 朗读；
+  // 无 TTS 时客户端明示并以音标降级，不假装听力）。
+  const listeningPool = seededShuffle(diagWords, `${seed}:listening`).slice(0, 6);
+  for (const w of listeningPool) {
+    const answer = firstMeaning(w.meaningsZh);
+    const distractors = seededShuffle(
+      diagWords.filter((o) => o.id !== w.id && firstMeaning(o.meaningsZh) !== answer),
+      `${seed}:listening-opt:${w.id}`,
+    )
+      .slice(0, 3)
+      .map((o) => firstMeaning(o.meaningsZh));
+    questions.push({
+      id: `listening:${w.id}`,
+      section: "listening",
+      sectionLabel: "听力",
+      prompt: "",
+      promptSub: `听发音选释义 · ${w.ipaUk || w.ipaUs}`,
+      speakText: w.word,
+      options: seededShuffle([answer, ...distractors], `${seed}:listening-shuffle:${w.id}`),
+      answer,
+      cefr: w.cefr,
+    });
+  }
+  void words;
+  return questions;
+}
+
+const assessmentSectionShape = z.object({
+  section: z.string(),
+  label: z.string(),
+  total: z.number(),
+  correct: z.number(),
+  pct: z.number(),
+});
+const assessmentReportShape = z.object({
+  id: z.number(),
+  milestone: z.number(),
+  localDate: z.string(),
+  activeDays: z.number(),
+  total: z.number(),
+  correct: z.number(),
+  scorePct: z.number(),
+  estimatedKnown: z.number(),
+  suggestedStart: z.string(),
+  sections: z.array(assessmentSectionShape),
+  strengths: z.array(z.string()),
+  weaknesses: z.array(z.string()),
+  recommendation: z.string(),
+  suggestedCourseName: z.string().nullable(),
+});
+
+function assessmentReportOut(row: typeof schema.stageAssessments.$inferSelect) {
+  const parseArr = <T,>(json: string): T[] => {
+    try {
+      const v = JSON.parse(json) as unknown;
+      return Array.isArray(v) ? (v as T[]) : [];
+    } catch {
+      return [];
+    }
+  };
+  return {
+    id: row.id,
+    milestone: row.milestone,
+    localDate: row.localDate,
+    activeDays: row.activeDays,
+    total: row.total,
+    correct: row.correct,
+    scorePct: row.scorePct,
+    estimatedKnown: row.estimatedKnown,
+    suggestedStart: row.suggestedStart,
+    sections: parseArr<z.infer<typeof assessmentSectionShape>>(row.sectionsJson),
+    strengths: parseArr<string>(row.strengthsJson),
+    weaknesses: parseArr<string>(row.weaknessesJson),
+    recommendation: row.recommendation,
+    suggestedCourseName: row.suggestedCourseName ?? null,
+  };
+}
+
+/** 负荷联动：只算今日新词临时量，不改课程每日量。 */
+function dailyLoadPlan(args: {
+  localDate: string;
+  reviewWeekday: number | null;
+  loadOverrideDate: string | null;
+  dailyAmount: number;
+  freshAvailable: number;
+  due: number;
+  reviewCap: number;
+}) {
+  const baseNew = Math.min(args.dailyAmount, args.freshAvailable);
+  const overridden = args.loadOverrideDate === args.localDate;
+  const weekday = new Date(`${args.localDate}T00:00:00Z`).getUTCDay();
+  const isReviewDay = args.reviewWeekday !== null && args.reviewWeekday === weekday;
+  // 到期过载阈值：到期超过单组复习上限（默认 40）即过载，
+  // 超得越多减得越多：>2 倍上限暂停新词，>上限减半（向上取整保底 1，
+  // 每日量本身为 0 时仍为 0）。与周复盘黄减 30%/红暂停同方向。
+  const cap = Math.max(1, args.reviewCap);
+  const overloaded = args.due > cap;
+  let plannedNew = baseNew;
+  let reason = "";
+  if (!overridden && isReviewDay && baseNew > 0) {
+    plannedNew = 0;
+    reason = "今天是复习日，只复习不推新词";
+  } else if (!overridden && overloaded && baseNew > 0) {
+    plannedNew = args.due > cap * 2 ? 0 : Math.max(1, Math.ceil(baseNew / 2));
+    reason =
+      plannedNew === 0
+        ? `到期 ${args.due} 条过载，今天暂停新词先清复习`
+        : `到期 ${args.due} 条过载，今日新词 ${baseNew} → ${plannedNew}`;
+  }
+  return {
+    baseNew,
+    plannedNew,
+    isReviewDay,
+    overloaded,
+    overridden,
+    reduced: plannedNew < baseNew,
+    reason,
+  };
+}
+
+/** 今日已首学（本课内、eventType=first 去重）：今日新词额度扣减真值。 */
+async function firstLearnedToday(ctx: Ctx, refs: CourseRef[], localDate: string): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const inCourse = new Set(refs.map((r) => `${r.kind}:${r.itemId}`));
+  const logs = await db.select().from(schema.reviewLog)
+    .where(and(eq(schema.reviewLog.localDate, localDate), eq(schema.reviewLog.eventType, "first")));
+  return new Set(logs.map((l) => `${l.kind}:${l.itemId}`).filter((k) => inCourse.has(k))).size;
+}
+
+const loadPlanShape = z.object({
+  baseNew: z.number(),
+  plannedNew: z.number(),
+  isReviewDay: z.boolean(),
+  overloaded: z.boolean(),
+  overridden: z.boolean(),
+  reduced: z.boolean(),
+  reason: z.string(),
+});
+
+/** 单元/整课徽章：已学口径与课程一致，幂等只发一次。 */
+async function awardBadges(ctx: Ctx, courseId: string, localDate: string) {
+  const db = ctx.db<typeof schema>();
+  const course = await getCourseRow(ctx, courseId);
+  const refs = await courseRefs(ctx, course);
+  const maps = await loadProgressMaps(ctx);
+  const unitMap = new Map<string, { title: string; total: number; learned: number }>();
+  let learnedTotal = 0;
+  let eligibleTotal = 0;
+  for (const ref of refs) {
+    // 查阅条目（rule/root）不进徽章分母，单元学完口径与队列一致。
+    if (isReferenceRef(ref, maps)) continue;
+    eligibleTotal += 1;
+    const unit = unitMap.get(ref.unitId) ?? { title: ref.unitTitle, total: 0, learned: 0 };
+    unit.total += 1;
+    const p = progressOf(ref, maps);
+    if (p && (p.reps > 0 || p.familiarity === "known")) {
+      unit.learned += 1;
+      learnedTotal += 1;
+    }
+    unitMap.set(ref.unitId, unit);
+  }
+  const existing = new Set(
+    (await db.select().from(schema.badges).where(eq(schema.badges.courseId, courseId))).map((b) => b.id),
+  );
+  const fresh: { id: string; courseId: string; unitId: string | null; title: string; earnedLocalDate: string }[] = [];
+  for (const [unitId, unit] of unitMap) {
+    if (unit.total > 0 && unit.learned >= unit.total) {
+      const id = `${courseId}:${unitId}`;
+      if (!existing.has(id)) {
+        fresh.push({ id, courseId, unitId, title: `${course.name} · ${unit.title}`, earnedLocalDate: localDate });
+      }
+    }
+  }
+  if (eligibleTotal > 0 && learnedTotal >= eligibleTotal) {
+    const id = `${courseId}:complete`;
+    if (!existing.has(id)) {
+      fresh.push({ id, courseId, unitId: null, title: `${course.name} · 整课完成`, earnedLocalDate: localDate });
+    }
+  }
+  for (const badge of fresh) {
+    await db.insert(schema.badges).values({ ...badge, createdAt: new Date() });
+  }
+  const all = await db
+    .select()
+    .from(schema.badges)
+    .where(eq(schema.badges.courseId, courseId))
+    .orderBy(asc(schema.badges.createdAt));
+  return {
+    newBadges: fresh.map((b) => ({ id: b.id, title: b.title, unitId: b.unitId })),
+    badges: all.map((b) => ({
+      id: b.id, title: b.title, unitId: b.unitId, earnedLocalDate: b.earnedLocalDate,
+    })),
+  };
+}
+
+
 export const Actions = {
   getHome: defineAction({
     description:
@@ -363,6 +1187,7 @@ export const Actions = {
     response: z.object({
       settings: settingsShape,
       dueWords: z.number(),
+      dueCustom: z.number(),
       dueChunks: z.number(),
       duePatterns: z.number(),
       newRemainingToday: z.number(),
@@ -423,6 +1248,8 @@ export const Actions = {
       chunkDailyRemaining: z.number(),
       patternDailyRemaining: z.number(),
       legacyScheduleTotal: z.number(),
+      activeWords: z.number(),
+      activeTotal: z.number(),
       // 复习日历：未来 30 天到期（今天含逾期，与到期队列同一判定），
       // 按词/词块/句型拆分；点某天的清单走 getDueDay。
       forecast30: z.array(
@@ -432,11 +1259,14 @@ export const Actions = {
           words: z.number(),
           chunks: z.number(),
           patterns: z.number(),
+          custom: z.number(),
         }),
       ),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      // 跨天失效的会话快照顺手清掉，保留今日会话可续原位置。
+      await cleanupStaleSessions(ctx, args.localDate);
       const settings = await loadSettings(ctx);
       const dueBefore = dueBeforeFor(args.localDate, args.tzOffsetMinutes);
       const wp = await db.select().from(schema.wordProgress);
@@ -458,6 +1288,14 @@ export const Actions = {
       const duePatterns = pp.filter(
         (p) => isDue(p, dueBefore),
       ).length;
+      const cup = await dueCustomProgress(ctx);
+      const dueCustom = cup.filter((p) => isDue(p, dueBefore)).length;
+      const profile = await derivedProfile(ctx);
+      await ensureBuiltinCourses(ctx);
+      const courseRows = await db.select().from(schema.courses);
+      const dailyOf = (id: string, fallback: number) =>
+        courseRows.find((c) => c.id === id)?.dailyAmount ?? fallback;
+      const currentDaily = dailyOf(settings.currentCourseId ?? "builtin-default", 12);
       const today = await todayCounts(ctx, args.localDate);
       const logDates = await db
         .select({ localDate: schema.reviewLog.localDate, mode: schema.reviewLog.mode })
@@ -489,15 +1327,16 @@ export const Actions = {
       const candidates = newWordCandidates(
         words,
         new Map(wp.map((p) => [p.wordId, p])),
-        settings.startCefr,
-        settings.goalProfile,
+        profile.startCefr,
+        profile.goalProfile,
       );
       return {
-        settings: settingsOut(settings),
+        settings: settingsOut(settings, profile),
         dueWords,
         dueChunks,
         duePatterns,
-        newRemainingToday: Math.max(0, settings.dailyNew - today.newLearned),
+        dueCustom,
+        newRemainingToday: Math.max(0, currentDaily - today.newLearned),
         today,
         streak,
         learnedWords: wp.filter((p) => p.reps > 0 || p.familiarity === "known").length,
@@ -551,12 +1390,15 @@ export const Actions = {
           legacySchedule: isLegacySchedule(wp.find((p) => p.wordId === w.id)),
           dueAt: wp.find((p) => p.wordId === w.id)?.dueAt?.toISOString() ?? null,
         })),
-        chunkDailyRemaining: Math.max(0, settings.chunkDaily - today.chunks),
-        patternDailyRemaining: Math.max(0, settings.patternDaily - today.patterns),
+        chunkDailyRemaining: Math.max(0, dailyOf("builtin-chunks", 5) - today.chunks),
+        patternDailyRemaining: Math.max(0, dailyOf("patterns-collocation", 5) + dailyOf("patterns-grammar", 5) - today.patterns),
         legacyScheduleTotal:
           wp.filter(isLegacySchedule).length +
           cp.filter(isLegacySchedule).length +
-          pp.filter(isLegacySchedule).length,
+          pp.filter(isLegacySchedule).length +
+          cup.filter(isLegacySchedule).length,
+        activeWords: (await db.select().from(schema.activeMarks)).filter((m) => m.kind === "word").length,
+        activeTotal: (await db.select().from(schema.activeMarks)).length,
         forecast30: Array.from({ length: 30 }, (_, i) => {
           const date = shiftDate(args.localDate, i);
           const tz = args.tzOffsetMinutes ?? 0;
@@ -570,12 +1412,14 @@ export const Actions = {
           const wordsDue = wp.filter(inBucket).length;
           const chunksDue = cp.filter(inBucket).length;
           const patternsDue = pp.filter(inBucket).length;
+          const customDue = cup.filter(inBucket).length;
           return {
             date,
-            due: wordsDue + chunksDue + patternsDue,
+            due: wordsDue + chunksDue + patternsDue + customDue,
             words: wordsDue,
             chunks: chunksDue,
             patterns: patternsDue,
+            custom: customDue,
           };
         }),
       };
@@ -584,7 +1428,7 @@ export const Actions = {
 
   updateSettings: defineAction({
     description:
-      "更新学习设置：每日分钟预算、单组复习上限（一次复习组取到期项的上限，默认 40，改后下一组立即生效）、主攻口音（en-GB 英音 / en-US 美音）、自然拼读拆分开关、五步闭环学习强度（auto 按深度或固定 D1/D2/D3）、读步开关与学步自动朗读开关（默认开）。每日量只认课程（改课程 dailyAmount），dailyNew/chunkDaily/patternDaily 为旧字段仅兼容旧备份导入；起始层/目标画像随选 CEFR/目标课自动同步。",
+      "更新学习设置：每日分钟预算、单组复习上限（一次复习组取到期项的上限，默认 40，改后下一组立即生效）、主攻口音（en-GB 英音 / en-US 美音）、自然拼读拆分开关、五步闭环学习强度（auto 按深度或固定 D1/D2/D3）、读步开关与学步自动朗读开关（默认开）、每周复习日（0 周日…6 周六，null 不设，当天只复习不推新词）、负荷联动今日覆盖日期（一键恢复原量）与例句成分标注开关。每日量只认课程（改课程 dailyAmount），dailyNew/chunkDaily/patternDaily 为旧字段仅兼容旧备份导入；起始层/目标画像随选 CEFR/目标课自动同步。",
     request: z.object({
       dailyNew: z.number().int().min(1).max(60).optional(),
       dailyMinutes: z.number().int().min(5).max(300).optional(),
@@ -599,12 +1443,16 @@ export const Actions = {
       learningIntensity: z.enum(["auto", "D1", "D2", "D3"]).optional(),
       readStepEnabled: z.boolean().optional(),
       autoReadEnabled: z.boolean().optional(),
+      reviewWeekday: z.number().int().min(0).max(6).nullable().optional(),
+      loadOverrideDate: localDate.nullable().optional(),
+      sentenceParseEnabled: z.boolean().optional(),
     }),
     response: z.object({ settings: settingsShape }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await loadSettings(ctx);
-      const { phonicsEnabled, readStepEnabled, autoReadEnabled, ...rest } = args;
+      // 旧每日量/起始层/目标字段停读停写（批3 双真值收口）：只认课程与派生画像。
+      const { phonicsEnabled, readStepEnabled, autoReadEnabled, sentenceParseEnabled, dailyNew: _dn, chunkDaily: _cd, patternDaily: _pd, startCefr: _sc, goalProfile: _gp, ...rest } = args;
       const [updated] = await db
         .update(schema.settings)
         .set({
@@ -618,149 +1466,19 @@ export const Actions = {
           ...(autoReadEnabled !== undefined
             ? { autoReadEnabled: autoReadEnabled ? 1 : 0 }
             : {}),
+          ...(sentenceParseEnabled !== undefined
+            ? { sentenceParseEnabled: sentenceParseEnabled ? 1 : 0 }
+            : {}),
           updatedAt: new Date(),
         })
         .where(eq(schema.settings.id, 1))
         .returning();
       ctx.invalidateQueries();
-      return { settings: settingsOut(updated ?? (await loadSettings(ctx))) };
+      return { settings: settingsOut(updated ?? (await loadSettings(ctx)), await derivedProfile(ctx)) };
     },
   }),
 
-  getStudyQueue: defineAction({
-    description:
-      "取一组学习卡：mode=new 按起始层与价值分（叠加目标画像主题权重）取未学新词；mode=review 按到期时间取到期词。传 courseId 时新词按课程引用顺序取未学（每日量用课程级），复习默认仍全局到期优先，onlyCourse=true 时只看本课到期。",
-    request: z.object({
-      mode: z.enum(["new", "review"]),
-      limit: z.number().int().min(1).max(400).optional(),
-      courseId: z.string().max(80).optional(),
-      onlyCourse: z.boolean().optional(),
-      localDate,
-      tzOffsetMinutes,
-    }),
-    response: z.object({
-      items: z.array(
-        z.object({
-          word: wordDetail,
-          progress: progressShape.nullable(),
-          suggestedDepth: z.string(),
-          gradePreviews: gradePreviewShape,
-        }),
-      ),
-      dueTotal: z.number(),
-      newRemainingToday: z.number(),
-    }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const settings = await loadSettings(ctx);
-      const wp = await db.select().from(schema.wordProgress);
-      const byId = new Map(wp.map((p) => [p.wordId, p]));
-      const dueBefore = dueBeforeFor(args.localDate, args.tzOffsetMinutes);
-      const due = wp
-        .filter((p) => isDue(p, dueBefore))
-        .sort(
-          (a, b) =>
-            (a.familiarity === "new" ? 0 : 1) - (b.familiarity === "new" ? 0 : 1) ||
-            (a.dueAt?.getTime() ?? 0) - (b.dueAt?.getTime() ?? 0),
-        );
-      const today = await todayCounts(ctx, args.localDate);
-      const newRemainingToday = Math.max(0, settings.dailyNew - today.newLearned);
-      const { wordById } = await dataset();
-      let picked: Word[] = [];
-      let dueTotal = due.length;
-      if (args.courseId) {
-        const course = await getCourseRow(ctx, args.courseId);
-        const refs = await courseRefs(ctx, course);
-        const wordRefs = refs.filter((r) => r.kind === "word");
-        if (args.mode === "review") {
-          const inCourse = new Set(wordRefs.map((r) => Number(r.itemId)));
-          const scoped = args.onlyCourse ? due.filter((p) => inCourse.has(p.wordId)) : due;
-          dueTotal = scoped.length;
-          const limit = args.limit ?? settings.reviewCap;
-          picked = scoped
-            .slice(0, limit)
-            .map((p) => wordById.get(p.wordId))
-            .filter((w): w is Word => Boolean(w));
-        } else {
-          const limit = args.limit ?? course.dailyAmount;
-          picked = wordRefs
-            .filter((r) => {
-              const prog = byId.get(Number(r.itemId));
-              return !prog || (prog.reps === 0 && prog.familiarity !== "known");
-            })
-            .slice(0, limit)
-            .map((r) => wordById.get(Number(r.itemId)))
-            .filter((w): w is Word => Boolean(w));
-        }
-      } else if (args.mode === "review") {
-        const limit = args.limit ?? settings.reviewCap;
-        picked = due
-          .slice(0, limit)
-          .map((p) => wordById.get(p.wordId))
-          .filter((w): w is Word => Boolean(w));
-      } else {
-        const limit = args.limit ?? Math.max(newRemainingToday, 0);
-        picked = newWordCandidates(
-          (await dataset()).words,
-          new Map(wp.map((p) => [p.wordId, p])),
-          settings.startCefr,
-          settings.goalProfile,
-        ).slice(0, limit);
-      }
-      const sentences = await sentenceMap(ctx, "word");
-      return {
-        items: await Promise.all(
-          picked.map(async (w) => {
-            const p = byId.get(w.id);
-            return {
-              word: await enrichWord(w),
-              progress: withSentence(progressOut(p), sentences.get(String(w.id))),
-              suggestedDepth: p?.depth ?? defaultDepth(w.valueScore),
-              gradePreviews: gradePreviews(srsStateOf(p), w.cefr),
-            };
-          }),
-        ),
-        dueTotal,
-        newRemainingToday,
-      };
-    },
-  }),
 
-  gradeWord: defineAction({
-    description:
-      "给一个单词评分：忘了（低置信，进生词本，1–3 天后抽查）/模糊（中低，进生词本，3–5 天）/记得（中高，进熟词本待确认，30 天起）/秒懂（高，进熟词本已确认，60 天起）。responseMs 只计展开释义前的回忆时间。",
-    request: z.object({
-      wordId: z.number().int().positive(),
-      grade: gradeEnum,
-      mode: z.enum(["learn", "review"]),
-      depth: z.enum(["D1", "D2", "D3"]).optional(),
-      responseMs: z.number().int().min(0).max(3600000).optional(),
-      sentence: z.string().max(500).optional(),
-      requeue: z.boolean().optional(),
-      localDate,
-      tzOffsetMinutes,
-    }),
-    response: z.object({
-      progress: progressShape,
-      nextLabel: z.string(),
-      logId: z.number(),
-      gradePreviews: gradePreviewShape,
-    }),
-    async handler(ctx, args) {
-      return gradeItemCore(ctx, {
-        kind: "word",
-        id: String(args.wordId),
-        grade: args.grade,
-        mode: args.mode,
-        depth: args.depth,
-        responseMs: args.responseMs,
-        sentence: args.sentence,
-        requeue: args.requeue,
-        localDate: args.localDate,
-        tzOffsetMinutes: args.tzOffsetMinutes,
-      });
-    },
-  }),
   setWordState: defineAction({
     description:
       "统一生熟度标识（详情页底部四格）：unknown 忘了进生词本（低置信，1–3 天后抽查）、unsure 模糊进生词本（中低，3–5 天）、known 记得进熟词本待确认（中高，30 天起）、master 秒懂进熟词本已确认（高，60 天起）、star 旧版生词标记（中低，3 天）、unstar/unmark 移出本子不改变已排抽查日、depth 调深度、reset 重置。流转记日志可撤销。",
@@ -885,6 +1603,7 @@ export const Actions = {
       progress: progressShape.nullable(),
       gradePreviews: gradePreviewShape,
       manualPreviews: gradePreviewShape,
+      active: z.boolean(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -901,6 +1620,7 @@ export const Actions = {
         progress: withSentence(progressOut(rows[0]), sentences.get(String(args.wordId))),
         gradePreviews: gradePreviews(srsStateOf(rows[0]), word.cefr),
         manualPreviews: manualPreviews(rows[0], word.cefr),
+        active: (await db.select().from(schema.activeMarks).where(and(eq(schema.activeMarks.kind, "word"), eq(schema.activeMarks.itemId, String(args.wordId))))).length > 0,
       };
     },
   }),
@@ -1076,7 +1796,7 @@ export const Actions = {
       cefr: z.string().max(4).default(""),
       facet: z.string().max(30).default(""),
       status: z
-        .enum(["all", "new", "learned", "learning", "review", "unmarked", "due", "pending"])
+        .enum(["all", "new", "learned", "learning", "review", "unmarked", "due", "pending", "active"])
         .default("all"),
       depth: z.enum(["", "D1", "D2", "D3"]).default(""),
       chunkType: z.string().max(10).default(""),
@@ -1134,10 +1854,10 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const settings = await loadSettings(ctx);
       const wp = await db.select().from(schema.wordProgress);
       const cp = await db.select().from(schema.chunkProgress);
       const pp = await db.select().from(schema.patternProgress);
+      const activeSet = new Set((await db.select().from(schema.activeMarks)).map((m) => `${m.kind}:${m.itemId}`));
       const wordProgress = new Map(wp.map((p) => [p.wordId, p]));
       const chunkProgress = new Map(cp.map((p) => [p.chunkId, p]));
       const patternProgress = new Map(pp.map((p) => [p.patternId, p]));
@@ -1172,6 +1892,7 @@ export const Actions = {
         dueAt: Date | null;
         due: boolean;
         starred: boolean;
+        active: boolean;
       }
       const entryDue = (p: AnyProgressRow | undefined): boolean =>
         isDue(p, dueBefore);
@@ -1205,6 +1926,7 @@ export const Actions = {
           dueAt: p?.dueAt ?? null,
           due: entryDue(p),
           starred: (p?.starred ?? 0) !== 0,
+          active: activeSet.has(`word:${w.id}`),
         };
       });
       const chunkEntries: Entry[] = chunks.map((c) => {
@@ -1239,6 +1961,7 @@ export const Actions = {
           dueAt: p?.dueAt ?? null,
           due: entryDue(p),
           starred: (p?.starred ?? 0) !== 0,
+          active: activeSet.has(`chunk:${c.id}`),
         };
       });
       const patternEntries: Entry[] = patterns.map((pat) => {
@@ -1271,6 +1994,7 @@ export const Actions = {
           dueAt: p?.dueAt ?? null,
           due: entryDue(p),
           starred: (p?.starred ?? 0) !== 0,
+          active: activeSet.has(`pattern:${pat.id}`),
         };
       });
       const entriesOf = (kind: "word" | "chunk" | "pattern") =>
@@ -1392,6 +2116,8 @@ export const Actions = {
           if (e.familiarity) return false;
         } else if (args.status === "due") {
           if (!e.due) return false;
+        } else if (args.status === "active") {
+          if (!e.active) return false;
         } else if (args.status === "pending") {
           if (!(e.familiarity === "new" && !e.due)) return false;
         } else if (args.status !== "all") {
@@ -1492,7 +2218,7 @@ export const Actions = {
         (args.page + 1) * args.pageSize,
       );
       return {
-        startCefr: settings.startCefr,
+        startCefr: (await derivedProfile(ctx)).startCefr,
         counts: {
           wordTotal: wordCounts.total,
           wordNewBook: wordCounts.newBook,
@@ -1558,157 +2284,13 @@ export const Actions = {
           ),
           due: e.due,
           starred: e.starred,
+          active: e.active,
         })),
       };
     },
   }),
 
-  getChunkQueue: defineAction({
-    description:
-      "取一组词块练习卡：到期词块优先，新词块只补今日每日目标的剩余量（扣今日已练与到期数）；达标后只剩到期，extra=true 为明确的加练一组。",
-    request: z.object({
-      limit: z.number().int().min(1).max(60).optional(),
-      extra: z.boolean().optional(),
-      courseId: z.string().max(80).optional(),
-      onlyCourse: z.boolean().optional(),
-      localDate,
-      tzOffsetMinutes,
-    }),
-    response: z.object({
-      dailySetting: z.number(),
-      todayDone: z.number(),
-      dailyRemaining: z.number(),
-      extra: z.boolean(),
-      items: z.array(
-        z.object({
-          chunk: chunkDetail,
-          progress: progressShape.nullable(),
-          isNew: z.boolean(),
-          gradePreviews: gradePreviewShape,
-        }),
-      ),
-      dueTotal: z.number(),
-    }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const settings = await loadSettings(ctx);
-      const { chunks, chunkById } = await dataset();
-      const cp = (await db.select().from(schema.chunkProgress)).filter((p) =>
-        chunkById.has(p.chunkId),
-      );
-      const byId = new Map(cp.map((p) => [p.chunkId, p]));
-      const dueBefore = dueBeforeFor(args.localDate, args.tzOffsetMinutes);
-      const due = cp
-        .filter((p) => isDue(p, dueBefore))
-        .sort(
-          (a, b) =>
-            (a.familiarity === "new" ? 0 : 1) - (b.familiarity === "new" ? 0 : 1) ||
-            (a.dueAt?.getTime() ?? 0) - (b.dueAt?.getTime() ?? 0),
-        );
-      const today = await todayCounts(ctx, args.localDate);
-      const course = args.courseId ? await getCourseRow(ctx, args.courseId) : null;
-      const courseRefIds = course
-        ? (await courseRefs(ctx, course)).filter((r) => r.kind === "chunk").map((r) => r.itemId)
-        : null;
-      const scopedDue = courseRefIds && args.onlyCourse
-        ? due.filter((p) => courseRefIds.includes(p.chunkId))
-        : due;
-      const allowance = dailyAllowance(
-        course ? course.dailyAmount : settings.chunkDaily,
-        today.chunks,
-        scopedDue.length,
-        args.extra ?? false,
-        args.limit,
-      );
-      const picked: { chunk: Chunk; isNew: boolean }[] = [];
-      for (const p of scopedDue.slice(0, allowance.dueCap)) {
-        const c = chunkById.get(p.chunkId);
-        if (c) picked.push({ chunk: c, isNew: false });
-      }
-      if (allowance.freshAllowance > 0 && courseRefIds) {
-        const fresh = courseRefIds
-          .map((id) => chunkById.get(id))
-          .filter((c): c is Chunk => Boolean(c))
-          .filter((c) => {
-            const p = byId.get(c.id);
-            return !p || (p.reps === 0 && p.familiarity !== "known");
-          });
-        for (const c of fresh.slice(0, allowance.freshAllowance)) {
-          picked.push({ chunk: c, isNew: (byId.get(c.id)?.reps ?? 0) === 0 });
-        }
-      } else if (allowance.freshAllowance > 0) {
-        const startIdx = cefrIndex(settings.startCefr);
-        const fresh = chunks
-          .filter((c) => {
-            const p = byId.get(c.id);
-            return !p || (p.reps === 0 && p.familiarity !== "known");
-          })
-          .sort(
-            (a, b) =>
-              (byId.get(a.id)?.familiarity === "new" ? 0 : 1) -
-                (byId.get(b.id)?.familiarity === "new" ? 0 : 1) ||
-              (a.variantOf ? 1 : 0) - (b.variantOf ? 1 : 0) ||
-              Math.abs(cefrIndex(a.cefr) - startIdx) - Math.abs(cefrIndex(b.cefr) - startIdx) ||
-              cefrIndex(a.cefr) - cefrIndex(b.cefr) ||
-              a.chunk.localeCompare(b.chunk),
-          );
-        for (const c of fresh.slice(0, allowance.freshAllowance)) {
-          picked.push({ chunk: c, isNew: (byId.get(c.id)?.reps ?? 0) === 0 });
-        }
-      }
-      const sentences = await sentenceMap(ctx, "chunk");
-      return {
-        dailySetting: course ? course.dailyAmount : settings.chunkDaily,
-        todayDone: today.chunks,
-        dailyRemaining: allowance.dailyRemaining,
-        extra: args.extra ?? false,
-        items: await Promise.all(
-          picked.map(async ({ chunk, isNew }) => {
-            const p = byId.get(chunk.id);
-            return {
-              chunk: await chunkOut(chunk),
-              progress: withSentence(progressOut(p), sentences.get(chunk.id)),
-              isNew,
-              gradePreviews: gradePreviews(srsStateOf(p), chunk.cefr),
-            };
-          }),
-        ),
-        dueTotal: scopedDue.length,
-      };
-    },
-  }),
 
-  gradeChunk: defineAction({
-    description: "给一个词块评分，与单词同一套置信度规则：忘了 1–3 天/模糊 3–5 天进生词本，记得 30 天起进熟词本待确认，秒懂 60 天起已确认。responseMs 只计展开释义前的时间。",
-    request: z.object({
-      chunkId: z.string().min(1).max(80),
-      grade: gradeEnum,
-      responseMs: z.number().int().min(0).max(3600000).optional(),
-      sentence: z.string().max(500).optional(),
-      requeue: z.boolean().optional(),
-      localDate,
-      tzOffsetMinutes,
-    }),
-    response: z.object({
-      progress: progressShape,
-      nextLabel: z.string(),
-      logId: z.number(),
-      gradePreviews: gradePreviewShape,
-    }),
-    async handler(ctx, args) {
-      return gradeItemCore(ctx, {
-        kind: "chunk",
-        id: args.chunkId,
-        grade: args.grade,
-        mode: "chunk",
-        responseMs: args.responseMs,
-        sentence: args.sentence,
-        requeue: args.requeue,
-        localDate: args.localDate,
-        tzOffsetMinutes: args.tzOffsetMinutes,
-      });
-    },
-  }),
   setChunkState: defineAction({
     description:
       "统一词块生熟度标识（详情页底部四格，与单词同一套置信度规则）：unknown 忘了进生词本（低，1–3 天）、unsure 模糊进生词本（中低，3–5 天）、known 记得进熟词本待确认（中高，30 天起）、master 秒懂已确认（高，60 天起）、star 旧版生词标记（中低，3 天）、unstar/unmark 移出不改变已排抽查日、reset 重置。流转记日志可撤销。",
@@ -1824,6 +2406,7 @@ export const Actions = {
       progress: progressShape.nullable(),
       gradePreviews: gradePreviewShape,
       manualPreviews: gradePreviewShape,
+      active: z.boolean(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -1840,183 +2423,12 @@ export const Actions = {
         progress: withSentence(progressOut(rows[0]), sentences.get(args.chunkId)),
         gradePreviews: gradePreviews(srsStateOf(rows[0]), chunk.cefr),
         manualPreviews: manualPreviews(rows[0], chunk.cefr),
+        active: (await db.select().from(schema.activeMarks).where(and(eq(schema.activeMarks.kind, "chunk"), eq(schema.activeMarks.itemId, args.chunkId)))).length > 0,
       };
     },
   }),
 
-  getPatternQueue: defineAction({
-    description:
-      "取一组句型练习卡（搭配句型 300 + 语法句型 100）：到期抽查不分家优先（先回忆框架），新学按 CEFR 与类别顺序、搭配:语法约 2:1 交错，只补今日每日目标的剩余量（扣今日已练与到期数）；达标后只剩到期，extra=true 为明确的加练一组。",
-    request: z.object({
-      limit: z.number().int().min(1).max(60).optional(),
-      extra: z.boolean().optional(),
-      courseId: z.string().max(80).optional(),
-      onlyCourse: z.boolean().optional(),
-      localDate,
-      tzOffsetMinutes,
-    }),
-    response: z.object({
-      dailySetting: z.number(),
-      todayDone: z.number(),
-      dailyRemaining: z.number(),
-      extra: z.boolean(),
-      items: z.array(
-        z.object({
-          pattern: patternDetail,
-          progress: progressShape.nullable(),
-          isNew: z.boolean(),
-          gradePreviews: gradePreviewShape,
-        }),
-      ),
-      dueTotal: z.number(),
-    }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const settings = await loadSettings(ctx);
-      const { patterns, patternById } = await dataset();
-      const pp = (await db.select().from(schema.patternProgress)).filter((p) =>
-        patternById.has(p.patternId),
-      );
-      const byId = new Map(pp.map((p) => [p.patternId, p]));
-      const dueBefore = dueBeforeFor(args.localDate, args.tzOffsetMinutes);
-      const due = pp
-        .filter((p) => isDue(p, dueBefore))
-        .sort(
-          (a, b) =>
-            (a.familiarity === "new" ? 0 : 1) - (b.familiarity === "new" ? 0 : 1) ||
-            (a.dueAt?.getTime() ?? 0) - (b.dueAt?.getTime() ?? 0),
-        );
-      const today = await todayCounts(ctx, args.localDate);
-      const course = args.courseId ? await getCourseRow(ctx, args.courseId) : null;
-      const courseRefIds = course
-        ? (await courseRefs(ctx, course)).filter((r) => r.kind === "pattern").map((r) => r.itemId)
-        : null;
-      const scopedDue = courseRefIds && args.onlyCourse
-        ? due.filter((p) => courseRefIds.includes(p.patternId))
-        : due;
-      const allowance = dailyAllowance(
-        course ? course.dailyAmount : settings.patternDaily,
-        today.patterns,
-        scopedDue.length,
-        args.extra ?? false,
-        args.limit,
-      );
-      const picked: { pattern: SentencePattern; isNew: boolean }[] = [];
-      for (const p of scopedDue.slice(0, allowance.dueCap)) {
-        const pat = patternById.get(p.patternId);
-        if (pat) picked.push({ pattern: pat, isNew: false });
-      }
-      if (allowance.freshAllowance > 0 && courseRefIds) {
-        const fresh = courseRefIds
-          .map((id) => patternById.get(id))
-          .filter((pat): pat is SentencePattern => Boolean(pat))
-          .filter((pat) => {
-            const p = byId.get(pat.id);
-            return !p || (p.reps === 0 && p.familiarity !== "known");
-          });
-        for (const pat of fresh.slice(0, allowance.freshAllowance)) {
-          picked.push({ pattern: pat, isNew: (byId.get(pat.id)?.reps ?? 0) === 0 });
-        }
-      } else if (allowance.freshAllowance > 0) {
-        const startIdx = cefrIndex(settings.startCefr);
-        const categoryRank = (pat: SentencePattern) => {
-          const order =
-            pat.group === "搭配句型"
-              ? CHUNK_CATEGORY_ORDER
-              : PATTERN_CATEGORY_ORDER;
-          const i = order.indexOf(pat.category);
-          return i < 0 ? order.length : i;
-        };
-        const freshOf = (group: SentencePattern["group"]) =>
-          patterns
-            .filter((pat) => {
-              if (pat.group !== group) return false;
-              const p = byId.get(pat.id);
-              return !p || (p.reps === 0 && p.familiarity !== "known");
-            })
-            .sort(
-              (a, b) =>
-                (byId.get(a.id)?.familiarity === "new" ? 0 : 1) -
-                  (byId.get(b.id)?.familiarity === "new" ? 0 : 1) ||
-                Math.abs(cefrIndex(a.cefr) - startIdx) - Math.abs(cefrIndex(b.cefr) - startIdx) ||
-                cefrIndex(a.cefr) - cefrIndex(b.cefr) ||
-                categoryRank(a) - categoryRank(b) ||
-                a.pattern.localeCompare(b.pattern),
-            );
-        // New items interleave 搭配:语法 ≈ 2:1 (C G C C G …; a 5-card
-        // group is 3搭配 + 2语法） so the 300 collocations never drown
-        // the 100 grammar frames. Due checks above ignore the ratio.
-        const freshCollocation = freshOf("搭配句型");
-        const freshGrammar = freshOf("语法句型");
-        let ci = 0;
-        let gi = 0;
-        let freshPicked = 0;
-        while (freshPicked < allowance.freshAllowance && (ci < freshCollocation.length || gi < freshGrammar.length)) {
-          const wantCollocation =
-            ci < freshCollocation.length &&
-            (gi >= freshGrammar.length ||
-              ci < Math.round(((freshPicked + 1) * 2) / 3));
-          const pat = wantCollocation
-            ? freshCollocation[ci++]
-            : freshGrammar[gi++];
-          if (!pat) break;
-          picked.push({ pattern: pat, isNew: (byId.get(pat.id)?.reps ?? 0) === 0 });
-          freshPicked += 1;
-        }
-      }
-      const sentences = await sentenceMap(ctx, "pattern");
-      return {
-        dailySetting: course ? course.dailyAmount : settings.patternDaily,
-        todayDone: today.patterns,
-        dailyRemaining: allowance.dailyRemaining,
-        extra: args.extra ?? false,
-        items: await Promise.all(
-          picked.map(async ({ pattern, isNew }) => {
-            const p = byId.get(pattern.id);
-            return {
-              pattern: await patternOut(pattern),
-              progress: withSentence(progressOut(p), sentences.get(pattern.id)),
-              isNew,
-              gradePreviews: gradePreviews(srsStateOf(p), pattern.cefr),
-            };
-          }),
-        ),
-        dueTotal: scopedDue.length,
-      };
-    },
-  }),
 
-  gradePattern: defineAction({
-    description: "给一个句型评分，与单词同一套置信度规则：忘了 1–3 天/模糊 3–5 天进生词本，记得 30 天起进熟词本待确认，秒懂 60 天起已确认。responseMs 只计展开释义前的时间。",
-    request: z.object({
-      patternId: z.string().min(1).max(80),
-      grade: gradeEnum,
-      responseMs: z.number().int().min(0).max(3600000).optional(),
-      sentence: z.string().max(500).optional(),
-      requeue: z.boolean().optional(),
-      localDate,
-      tzOffsetMinutes,
-    }),
-    response: z.object({
-      progress: progressShape,
-      nextLabel: z.string(),
-      logId: z.number(),
-      gradePreviews: gradePreviewShape,
-    }),
-    async handler(ctx, args) {
-      return gradeItemCore(ctx, {
-        kind: "pattern",
-        id: args.patternId,
-        grade: args.grade,
-        mode: "pattern",
-        responseMs: args.responseMs,
-        sentence: args.sentence,
-        requeue: args.requeue,
-        localDate: args.localDate,
-        tzOffsetMinutes: args.tzOffsetMinutes,
-      });
-    },
-  }),
   setPatternState: defineAction({
     description:
       "统一句型生熟度标识（详情页底部四格，与单词/词块同一套置信度规则）：unknown 忘了进生词本（低，1–3 天）、unsure 模糊进生词本（中低，3–5 天）、known 记得进熟词本待确认（中高，30 天起）、master 秒懂已确认（高，60 天起）、star 旧版生词标记（中低，3 天）、unstar/unmark 移出不改变已排抽查日、reset 重置。流转记日志可撤销。",
@@ -2132,6 +2544,7 @@ export const Actions = {
       progress: progressShape.nullable(),
       gradePreviews: gradePreviewShape,
       manualPreviews: gradePreviewShape,
+      active: z.boolean(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -2148,6 +2561,7 @@ export const Actions = {
         progress: withSentence(progressOut(rows[0]), sentences.get(args.patternId)),
         gradePreviews: gradePreviews(srsStateOf(rows[0]), pattern.cefr),
         manualPreviews: manualPreviews(rows[0], pattern.cefr),
+        active: (await db.select().from(schema.activeMarks).where(and(eq(schema.activeMarks.kind, "pattern"), eq(schema.activeMarks.itemId, args.patternId)))).length > 0,
       };
     },
   }),
@@ -2374,6 +2788,18 @@ export const Actions = {
         suggestedStart: suggested,
         perLevelJson: JSON.stringify(perLevel),
       });
+      // 答错回流（批1）：诊断答错入错误日志，与 markKnown 开关无关。
+      for (const a of args.answers) {
+        if (a.correct) continue;
+        const w = wordById.get(a.wordId);
+        if (!w) continue;
+        await recordError(ctx, {
+          kind: "word", itemId: String(a.wordId), title: w.word,
+          correctText: `${w.word} · ${w.meaningsZh}`, errorType: "meaning",
+          sourceMode: "diagnostic", localDate: args.localDate,
+          wrongText: `诊断${a.rating}但答错`,
+        });
+      }
       let markedKnown = 0;
       let markedNew = 0;
       let skipped = 0;
@@ -2501,6 +2927,17 @@ export const Actions = {
         suggestedChunkDaily,
         answersJson: JSON.stringify(valid),
       });
+      for (const a of valid) {
+        if (a.can) continue;
+        const chunk = chunkById.get(a.chunkId);
+        if (!chunk) continue;
+        await recordError(ctx, {
+          kind: "chunk", itemId: a.chunkId, title: chunk.chunk,
+          correctText: `${chunk.chunk} · ${chunk.meaningsZh}`, errorType: "chunk",
+          sourceMode: "diagnostic", localDate: args.localDate,
+          wrongText: "词块自检还不能造句",
+        });
+      }
       let markedNew = 0;
       const now = new Date();
       for (const a of valid) {
@@ -2668,9 +3105,11 @@ export const Actions = {
       if (scope?.kind === "course" && scope.courseId) {
         const course = await getCourseRow(ctx, scope.courseId);
         const refs = await courseRefs(ctx, course);
-        const inUnit = scope.unitId
+        const quizMaps = await loadProgressMaps(ctx);
+        const inUnit = (scope.unitId
           ? refs.filter((r) => r.unitId === scope.unitId)
-          : refs;
+          : refs
+        ).filter((r) => !isReferenceRef(r, quizMaps));
         scopedKeys = new Set(inUnit.map((r) => `${r.kind}:${r.itemId}`));
         const unitTitle = inUnit[0]?.unitTitle;
         scopeLabel =
@@ -3036,12 +3475,12 @@ export const Actions = {
           pool = newWordCandidates(
             words,
             new Map(wp.map((row) => [row.wordId, row])),
-            settings.startCefr,
-            settings.goalProfile,
+            (await derivedProfile(ctx)).startCefr,
+            (await derivedProfile(ctx)).goalProfile,
           )
             .slice(0, 300)
             .map(toQuizWord);
-          scopeNote = `${settings.startCefr} 层队列`;
+          scopeNote = `${(await derivedProfile(ctx)).startCefr} 层队列`;
         }
       }
       const ipaOf = (w: QuizWord) =>
@@ -3283,6 +3722,14 @@ export const Actions = {
           prevDueAt: null,
           localDate: args.localDate,
         });
+        if (!args.correct) {
+          await recordError(ctx, {
+            kind: "knowledge", itemId: args.itemId, title: args.itemId,
+            correctText: "回专栏对应条目查阅", errorType: args.quizType,
+            sourceMode: `quiz:${args.quizType}`, localDate: args.localDate,
+            wrongText: `${ERROR_TYPE_LABELS[args.quizType] ?? args.quizType}答错`,
+          });
+        }
         ctx.invalidateQueries();
         return {
           ok: true,
@@ -3309,6 +3756,7 @@ export const Actions = {
       } else if (!cefr) {
         throw new Error("测验条目不在库中");
       }
+      const undoBefore = await captureUndoSide(ctx, args.kind, args.itemId);
       if (args.sentence?.trim()) {
         await saveSentence(ctx, args.kind, args.itemId, args.sentence);
       }
@@ -3455,7 +3903,7 @@ export const Actions = {
         }
         reflow = `已进生词本（${grade === "hard" ? "模糊" : "忘了"}），${Math.round(srs.intervalDays)} 天后抽查`;
       }
-      await db.insert(schema.reviewLog).values({
+      const [quizLog] = await db.insert(schema.reviewLog).values({
         kind: args.kind,
         itemId: args.itemId,
         mode: `quiz:${args.quizType}`,
@@ -3469,7 +3917,24 @@ export const Actions = {
         eventType: "quiz",
         prevDueAt: prev?.dueAt ?? null,
         localDate: args.localDate,
-      });
+      }).returning({ id: schema.reviewLog.id });
+      // P0：答错汇入错误日志；口语说对 / 造句用过点亮主动。
+      const tc = await itemTitleCorrect(ctx, args.kind, args.itemId);
+      if (!args.correct) {
+        await recordError(ctx, {
+          kind: args.kind, itemId: args.itemId, title: tc.title,
+          correctText: tc.correctText, errorType: args.quizType,
+          sourceMode: `quiz:${args.quizType}`, localDate: args.localDate,
+          wrongText: `${ERROR_TYPE_LABELS[args.quizType] ?? args.quizType}答错`,
+        });
+      }
+      if (args.correct && args.quizType === "speaking") {
+        await markActive(ctx, args.kind, args.itemId, "speaking");
+      }
+      if (args.sentence?.trim() && textUsesItem(args.sentence, tc.title)) {
+        await markActive(ctx, args.kind, args.itemId, "sentence");
+      }
+      if (quizLog?.id) await finishUndoJournal(ctx, quizLog.id, args.kind, args.itemId, prev ?? null, undoBefore);
       ctx.invalidateQueries();
       return { ok: true, reflow };
     },
@@ -3632,7 +4097,8 @@ export const Actions = {
           };
         }
         const x = customById.get(itemId);
-        if (!x || !firstSense(x.meaningsZh)) return null;
+        // 查阅条目（rule/root）不进专项练习取词。
+        if (!x || isReferenceItemType(x.itemType) || !firstSense(x.meaningsZh)) return null;
         return {
           ...base,
           word: x.word,
@@ -3735,7 +4201,7 @@ export const Actions = {
             }
           }
         }
-        for (const w of newWordCandidates(words, wordProg, settings.startCefr, settings.goalProfile)) {
+        for (const w of newWordCandidates(words, wordProg, (await derivedProfile(ctx)).startCefr, (await derivedProfile(ctx)).goalProfile)) {
           push(build("word", String(w.id), order++));
           if (pool.length >= 400) break;
         }
@@ -3834,6 +4300,12 @@ export const Actions = {
         reviewAccuracy: z.number().nullable(),
         quizAccuracy: z.number().nullable(),
         streak: z.number(),
+        // 任务课进度：自定义条目已学/总数 + 任务产出次数（口语/写作拆分）。
+        taskLearned: z.number(),
+        taskTotal: z.number(),
+        taskOutputs: z.number(),
+        taskSpeaking: z.number(),
+        taskWriting: z.number(),
       }),
       diagnostics: z.array(
         z.object({
@@ -3864,11 +4336,14 @@ export const Actions = {
       const pp = (await db.select().from(schema.patternProgress)).filter((p) =>
         patternById.has(p.patternId),
       );
+      // 已学口径全应用一份：reps>0 或熟词本。仅收藏/手动标记生词建的
+      // reps=0 行不算已开始，避免 CEFR 已开始数与已学单词数对不上账。
+      const learnedWp = wp.filter((p) => p.reps > 0 || p.familiarity === "known");
       const perCefr = CEFR_LEVELS.map((cefr) => {
         const total = words.filter((w) => w.cefr === cefr).length;
         let started = 0;
         let knownOrMastered = 0;
-        for (const p of wp) {
+        for (const p of learnedWp) {
           if (wordById.get(p.wordId)?.cefr !== cefr) continue;
           started += 1;
           if (p.familiarity === "known") knownOrMastered += 1;
@@ -3877,11 +4352,11 @@ export const Actions = {
       });
       const statusCounts = ["learning", "review", "mastered"].map((status) => ({
         status,
-        count: wp.filter((p) => p.status === status).length,
+        count: learnedWp.filter((p) => p.status === status).length,
       }));
       const depthCounts = ["D1", "D2", "D3"].map((depth) => ({
         depth,
-        count: wp.filter((p) => p.depth === depth).length,
+        count: learnedWp.filter((p) => p.depth === depth).length,
       }));
       const log = await db
         .select()
@@ -3911,6 +4386,7 @@ export const Actions = {
       const tz = args.tzOffsetMinutes ?? 0;
       const localDateOf = (d: Date) =>
         new Date(d.getTime() - tz * 60000).toISOString().slice(0, 10);
+      const cupStats = await dueCustomProgress(ctx);
       const forecast7 = Array.from({ length: 7 }, (_, i) => {
         const date = shiftDate(args.localDate, i);
         const countDue = (p: AnyProgressRow) => {
@@ -3925,7 +4401,8 @@ export const Actions = {
           due:
             wp.filter(countDue).length +
             cp.filter(countDue).length +
-            pp.filter(countDue).length,
+            pp.filter(countDue).length +
+            cupStats.filter(countDue).length,
         };
       });
       const quizRows = log.filter((r) => r.mode.startsWith("quiz"));
@@ -3963,6 +4440,10 @@ export const Actions = {
         .from(schema.diagnosticResults)
         .orderBy(desc(schema.diagnosticResults.id))
         .limit(10);
+      const customRows = await db.select().from(schema.customItems);
+      const customProg = await db.select().from(schema.customProgress);
+      const taskDoneRows = (await db.select().from(schema.taskOutputs))
+        .filter((r) => r.status === "done");
       return {
         perCefr,
         statusCounts,
@@ -4017,6 +4498,13 @@ export const Actions = {
             ),
             args.localDate,
           ),
+          taskLearned: customProg.filter(
+            (p) => p.reps > 0 || p.familiarity === "known",
+          ).length,
+          taskTotal: customRows.length,
+          taskOutputs: taskDoneRows.length,
+          taskSpeaking: taskDoneRows.filter((r) => r.taskType === "speaking").length,
+          taskWriting: taskDoneRows.filter((r) => r.taskType === "writing").length,
         },
         checkStats,
         diagnostics: diagnostics.map((d) => ({
@@ -4033,7 +4521,7 @@ export const Actions = {
 
   undoGrade: defineAction({
     description:
-      "撤销一次评分：按日志里保存的评分前快照恢复该词/词块/句型进度，并删除这条学习日志。",
+      "撤销一次评分：仅限该条目最新一条评分（词/词块/句型/自定义），按评分前快照恢复进度并回滚错误日志、主动标记、造句与任务产出副作用，删除这条学习日志。",
     request: z.object({ logId: z.number().int().positive() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
@@ -4044,7 +4532,17 @@ export const Actions = {
         .where(eq(schema.reviewLog.id, args.logId));
       const log = rows[0];
       if (!log || log.prevStateJson == null) throw new Error("这条评分无法撤销");
-      const prev = JSON.parse(log.prevStateJson) as Record<string, unknown> | null;
+      if (!["word", "chunk", "pattern", "custom"].includes(log.kind)) {
+        throw new Error("这条记录不是可撤销的评分");
+      }
+      const later = await db.select({ id: schema.reviewLog.id }).from(schema.reviewLog)
+        .where(and(eq(schema.reviewLog.kind, log.kind), eq(schema.reviewLog.itemId, log.itemId), gt(schema.reviewLog.id, log.id)))
+        .limit(1);
+      if (later.length > 0) throw new Error("只能撤销该条目最新一次评分");
+      const parsed = JSON.parse(log.prevStateJson) as Record<string, unknown> | null;
+      const journal = parsed && parsed.__undoV === 2 ? parsed : null;
+      const prev = (journal ? (journal.progress as Record<string, unknown> | null) : parsed) ?? null;
+      const side = journal ? (journal.side as Record<string, unknown>) : null;
       const revive = (v: unknown) =>
         typeof v === "string" || typeof v === "number" ? new Date(v) : null;
       if (log.kind === "word") {
@@ -4121,7 +4619,7 @@ export const Actions = {
             updatedAt: revive(prev.updatedAt) ?? new Date(),
           });
         }
-      } else {
+      } else if (log.kind === "chunk") {
         await db
           .delete(schema.chunkProgress)
           .where(eq(schema.chunkProgress.chunkId, log.itemId));
@@ -4146,7 +4644,81 @@ export const Actions = {
           });
         }
       }
+      // 副作用回滚（v2 日记）：错误日志/主动标记/造句/任务产出+草稿。
+      if (side) {
+        const reviveDate = (v: unknown) => typeof v === "string" || typeof v === "number" ? new Date(v) : new Date();
+        for (const ch of (side.errorChanges as { id: number; prev: Record<string, unknown> | null }[]) ?? []) {
+          if (!ch.prev) {
+            await db.delete(schema.errorLog).where(eq(schema.errorLog.id, ch.id));
+          } else {
+            const e = ch.prev;
+            await db.update(schema.errorLog).set({
+              title: e.title as string, wrongText: e.wrongText as string,
+              correctText: e.correctText as string, errorType: e.errorType as string,
+              layer: e.layer as "A" | "B" | "C", sourceMode: e.sourceMode as string,
+              localDate: e.localDate as string, stage: e.stage as number,
+              dueDate: e.dueDate as string, resolved: e.resolved as number,
+              hitCount: e.hitCount as number, updatedAt: reviveDate(e.updatedAt),
+            }).where(eq(schema.errorLog.id, ch.id));
+          }
+        }
+        for (const ch of (side.activeChanges as { kind: GradeKind; itemId: string; prev: Record<string, unknown> | null }[]) ?? []) {
+          await db.delete(schema.activeMarks)
+            .where(and(eq(schema.activeMarks.kind, ch.kind), eq(schema.activeMarks.itemId, ch.itemId)));
+          if (ch.prev) {
+            await db.insert(schema.activeMarks).values({
+              kind: ch.kind, itemId: ch.itemId, source: ch.prev.source as string,
+              useCount: ch.prev.useCount as number,
+              firstAt: reviveDate(ch.prev.firstAt), lastAt: reviveDate(ch.prev.lastAt),
+            });
+          }
+        }
+        if (side.sentenceChanged) {
+          await db.delete(schema.userSentences)
+            .where(and(eq(schema.userSentences.kind, log.kind as GradeKind), eq(schema.userSentences.itemId, log.itemId)));
+          const sp = side.sentencePrev as Record<string, unknown> | null;
+          if (sp) {
+            await db.insert(schema.userSentences).values({
+              kind: log.kind as GradeKind, itemId: log.itemId,
+              sentence: sp.sentence as string, updatedAt: reviveDate(sp.updatedAt),
+            });
+          }
+        }
+        for (const id of (side.doneIds as number[]) ?? []) {
+          await db.delete(schema.taskOutputs).where(eq(schema.taskOutputs.id, id));
+        }
+        for (const d of (side.draftPrev as Record<string, unknown>[]) ?? []) {
+          const exists = await db.select({ id: schema.taskOutputs.id }).from(schema.taskOutputs)
+            .where(eq(schema.taskOutputs.id, d.id as number));
+          if (exists.length === 0) {
+            await db.insert(schema.taskOutputs).values({
+              id: d.id as number, itemId: d.itemId as string,
+              taskType: d.taskType as never, status: "draft",
+              text: d.text as string, words: d.words as number,
+              sentences: d.sentences as number, seconds: d.seconds as number,
+              checklistJson: d.checklistJson as string, localDate: d.localDate as string,
+              createdAt: reviveDate(d.createdAt), updatedAt: reviveDate(d.updatedAt),
+            });
+          }
+        }
+      }
       await db.delete(schema.reviewLog).where(eq(schema.reviewLog.id, args.logId));
+      // 旧格式日志无日记：任务结算撤销兜底删同条目同日最近产出。
+      if (!side && log.kind === "custom") {
+        const outs = await db
+          .select()
+          .from(schema.taskOutputs)
+          .where(and(
+            eq(schema.taskOutputs.itemId, log.itemId),
+            eq(schema.taskOutputs.status, "done"),
+            eq(schema.taskOutputs.localDate, log.localDate),
+          ))
+          .orderBy(desc(schema.taskOutputs.id))
+          .limit(1);
+        if (outs[0]) {
+          await db.delete(schema.taskOutputs).where(eq(schema.taskOutputs.id, outs[0].id));
+        }
+      }
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -4217,6 +4789,7 @@ export const Actions = {
       const pp = (await db.select().from(schema.patternProgress)).filter((p) =>
         patternById.has(p.patternId),
       );
+      const cupCourse = await dueCustomProgress(ctx);
       return {
         startedLocalDate,
         currentDay,
@@ -4224,7 +4797,8 @@ export const Actions = {
         dueTotal:
           wp.filter((p) => isDue(p, dueBefore)).length +
           cp.filter((p) => isDue(p, dueBefore)).length +
-          pp.filter((p) => isDue(p, dueBefore)).length,
+          pp.filter((p) => isDue(p, dueBefore)).length +
+          cupCourse.filter((p) => isDue(p, dueBefore)).length,
         overdueTotal: (() => {
           const todayStart = dayStartUtc(args.localDate, args.tzOffsetMinutes ?? 0);
           const overdue = (p: AnyProgressRow) =>
@@ -4232,7 +4806,8 @@ export const Actions = {
           return (
             wp.filter(overdue).length +
             cp.filter(overdue).length +
-            pp.filter(overdue).length
+            pp.filter(overdue).length +
+            cupCourse.filter(overdue).length
           );
         })(),
         learnedWords: wp.filter(
@@ -4588,92 +5163,248 @@ export const Actions = {
     },
   }),
 
+
+  getGovernancePreview: defineAction({
+    description: "治理清单预览（只读）：孤儿自定义条目（无课程引用）、已删课程的导入批次、过期备份快照、重复课程引用与分类轴矛盾，逐类计数并列样本；清理前先看这里。",
+    request: z.object({ localDate }),
+    response: z.object({
+      orphanItems: z.object({ count: z.number(), withProgress: z.number(), sample: z.array(z.object({ id: z.string(), title: z.string(), itemType: z.string(), hasProgress: z.boolean() })) }),
+      deletedBatches: z.object({ count: z.number(), sample: z.array(z.string()) }),
+      expiredSnapshots: z.object({ count: z.number(), sample: z.array(z.object({ id: z.string(), label: z.string(), createdAt: z.string() })) }),
+      duplicateRefs: z.number(),
+      classificationFixes: z.object({ count: z.number(), sample: z.array(z.string()) }),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [items, refs, courses, batches, snapshots, prog] = await Promise.all([
+        db.select().from(schema.customItems), db.select().from(schema.courseItems),
+        db.select().from(schema.courses), db.select().from(schema.importBatches),
+        db.select().from(schema.backupSnapshots).orderBy(desc(schema.backupSnapshots.createdAt)),
+        db.select().from(schema.customProgress),
+      ]);
+      const referenced = new Set(refs.filter((r) => r.kind === "custom").map((r) => r.itemId));
+      const progIds = new Set(prog.map((r) => r.customId));
+      const orphans = items.filter((i) => !referenced.has(i.id));
+      const courseIds = new Set(courses.map((c) => c.id));
+      const deletedBatches = batches.filter((b) => !courseIds.has(b.courseId));
+      const cutoff = new Date(`${args.localDate}T00:00:00Z`).getTime() - 30 * 86400000;
+      const latestLive = snapshots.find((x) => x.undone === 0);
+      const expired = snapshots.filter((x) => x.undone !== 0 || (x.id !== latestLive?.id && x.createdAt.getTime() < cutoff));
+      const refKeys = new Map<string, number>();
+      for (const r of refs) refKeys.set(`${r.courseId}:${r.kind}:${r.itemId}`, (refKeys.get(`${r.courseId}:${r.kind}:${r.itemId}`) ?? 0) + 1);
+      const duplicateRefs = [...refKeys.values()].reduce((a, n) => a + Math.max(0, n - 1), 0);
+      const fixes: string[] = [];
+      for (const c of courses) {
+        const rec = reconcileCourseClassification(c);
+        if (rec.reasons.length) fixes.push(`课程「${c.name}」：${rec.reasons.join("；")}`);
+      }
+      for (const i of items) {
+        const rec = reconcileItemClassification(i);
+        if (rec.reasons.length) fixes.push(`条目「${i.word}」：${rec.reasons.join("；")}`);
+      }
+      return {
+        orphanItems: {
+          count: orphans.length,
+          withProgress: orphans.filter((i) => progIds.has(i.id)).length,
+          sample: orphans.slice(0, 50).map((i) => ({ id: i.id, title: i.word, itemType: i.itemType, hasProgress: progIds.has(i.id) })),
+        },
+        deletedBatches: { count: deletedBatches.length, sample: deletedBatches.slice(0, 20).map((b) => b.id) },
+        expiredSnapshots: {
+          count: expired.length,
+          sample: expired.slice(0, 20).map((x) => ({ id: x.id, label: x.label, createdAt: x.createdAt.toISOString() })),
+        },
+        duplicateRefs,
+        classificationFixes: { count: fixes.length, sample: fixes.slice(0, 50) },
+      };
+    },
+  }),
+
+  applyGovernanceCleanup: defineAction({
+    description: "执行治理清理（先存全量快照可整批撤销）：按所选类别删孤儿条目及其进度/错误/主动/造句/产出、已删课程批次、过期快照、重复引用，或校正分类轴；不选的类别不动。",
+    request: z.object({
+      localDate,
+      categories: z.array(z.enum(["orphans", "deletedBatches", "expiredSnapshots", "duplicateRefs", "classification"])).min(1).max(5),
+    }),
+    response: z.object({
+      snapshotId: z.string(), orphans: z.number(), deletedBatches: z.number(),
+      expiredSnapshots: z.number(), duplicateRefs: z.number(), classification: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { payload } = await collectBackup(ctx, args.localDate);
+      const snapshotId = `snap-gov-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      await db.insert(schema.backupSnapshots).values({
+        id: snapshotId, label: `治理清理前快照 ${args.localDate}`,
+        payloadJson: JSON.stringify(payload), undone: 0, createdAt: new Date(),
+      });
+      const result = { snapshotId, orphans: 0, deletedBatches: 0, expiredSnapshots: 0, duplicateRefs: 0, classification: 0 };
+      const cats = new Set(args.categories);
+      if (cats.has("orphans")) {
+        const refs = await db.select().from(schema.courseItems);
+        const referenced = new Set(refs.filter((r) => r.kind === "custom").map((r) => r.itemId));
+        const orphans = (await db.select().from(schema.customItems)).filter((i) => !referenced.has(i.id));
+        for (const item of orphans) {
+          await db.delete(schema.customProgress).where(eq(schema.customProgress.customId, item.id));
+          await db.delete(schema.errorLog).where(and(eq(schema.errorLog.kind, "custom"), eq(schema.errorLog.itemId, item.id)));
+          await db.delete(schema.activeMarks).where(and(eq(schema.activeMarks.kind, "custom"), eq(schema.activeMarks.itemId, item.id)));
+          await db.delete(schema.userSentences).where(and(eq(schema.userSentences.kind, "custom"), eq(schema.userSentences.itemId, item.id)));
+          await db.delete(schema.taskOutputs).where(eq(schema.taskOutputs.itemId, item.id));
+          await db.delete(schema.customItems).where(eq(schema.customItems.id, item.id));
+        }
+        result.orphans = orphans.length;
+      }
+      if (cats.has("deletedBatches")) {
+        const courseIds = new Set((await db.select({ id: schema.courses.id }).from(schema.courses)).map((c) => c.id));
+        const dead = (await db.select().from(schema.importBatches)).filter((b) => !courseIds.has(b.courseId));
+        for (const b of dead) await db.delete(schema.importBatches).where(eq(schema.importBatches.id, b.id));
+        result.deletedBatches = dead.length;
+      }
+      if (cats.has("expiredSnapshots")) {
+        const snapshots = await db.select().from(schema.backupSnapshots).orderBy(desc(schema.backupSnapshots.createdAt));
+        const cutoff = new Date(`${args.localDate}T00:00:00Z`).getTime() - 30 * 86400000;
+        const latestLive = snapshots.find((x) => x.undone === 0 && x.id !== snapshotId);
+        const expired = snapshots.filter((x) => x.id !== snapshotId && (x.undone !== 0 || (x.id !== latestLive?.id && x.createdAt.getTime() < cutoff)));
+        for (const x of expired) await db.delete(schema.backupSnapshots).where(eq(schema.backupSnapshots.id, x.id));
+        result.expiredSnapshots = expired.length;
+      }
+      if (cats.has("duplicateRefs")) {
+        const refs = await db.select().from(schema.courseItems).orderBy(asc(schema.courseItems.id));
+        const seen = new Set<string>();
+        for (const r of refs) {
+          const key = `${r.courseId}:${r.kind}:${r.itemId}`;
+          if (seen.has(key)) {
+            await db.delete(schema.courseItems).where(eq(schema.courseItems.id, r.id));
+            result.duplicateRefs += 1;
+          } else seen.add(key);
+        }
+      }
+      if (cats.has("classification")) {
+        for (const c of await db.select().from(schema.courses)) {
+          const rec = reconcileCourseClassification(c);
+          if (!rec.reasons.length) continue;
+          await db.update(schema.courses).set({
+            courseType: rec.courseType, courseRole: rec.courseRole as typeof c.courseRole,
+            skillChain: rec.skillChain as typeof c.skillChain,
+            sourceKind: rec.sourceKind as typeof c.sourceKind, updatedAt: new Date(),
+          }).where(eq(schema.courses.id, c.id));
+          result.classification += 1;
+        }
+        for (const i of await db.select().from(schema.customItems)) {
+          const rec = reconcileItemClassification(i);
+          if (!rec.reasons.length) continue;
+          await db.update(schema.customItems).set({
+            itemType: rec.itemType, taskType: rec.taskType,
+            skillChain: rec.skillChain as typeof i.skillChain,
+          }).where(eq(schema.customItems.id, i.id));
+          result.classification += 1;
+        }
+      }
+      ctx.invalidateQueries();
+      return result;
+    },
+  }),
+
   exportProgressData: defineAction({
     description:
-      "导出全部个人学习数据为 JSON 备份（设置、单词/词块/句型进度、复习日志、诊断、造句、弹性计划与知识专栏状态；不含内置词库）。",
+      "导出全部个人学习数据为 JSON 备份（带版本号与导出时间）：设置、全部课程/单元/引用、自定义词条与进度、单词/词块/句型进度、复习日志、诊断、造句、错误日志、阅读记录、主动标记、周复盘调整、导入批次、知识专栏、任务产出与草稿、阶段评估、单元徽章与会话快照（标注含会话）；不含内置词库与恢复前快照本身。",
     request: z.object({ localDate }),
     response: z.object({
       filename: z.string(),
       json: z.string(),
-      counts: z.object({
-        wordProgress: z.number(),
-        chunkProgress: z.number(),
-        patternProgress: z.number(),
-        reviewLog: z.number(),
-      }),
+      version: z.number(),
+      counts: z.record(z.string(), z.number()),
     }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const settings = await loadSettings(ctx);
-      const wordProgress = await db.select().from(schema.wordProgress);
-      const chunkProgress = await db.select().from(schema.chunkProgress);
-      const patternProgress = await db.select().from(schema.patternProgress);
-      const reviewLog = await db
-        .select()
-        .from(schema.reviewLog)
-        .orderBy(asc(schema.reviewLog.id));
-      const payload = {
-        app: "ying-yu-dan-ci-xue-xi-ying-yong",
-        exportedLocalDate: args.localDate,
-        exportedAt: new Date().toISOString(),
-        settings: settingsOut(settings),
-        wordProgress,
-        chunkProgress,
-        patternProgress,
-        reviewLog,
-        diagnosticState: await db.select().from(schema.diagnosticState),
-        diagnosticResults: await db.select().from(schema.diagnosticResults),
-        diagnosticChunkResults: await db
-          .select()
-          .from(schema.diagnosticChunkResults),
-        userSentences: await db.select().from(schema.userSentences),
-        courseState: await db.select().from(schema.courseState),
-        courseLessons: await db.select().from(schema.courseLessons),
-        moduleProgress: (await db.select().from(schema.moduleProgress)).filter(
-          (r) => r.moduleId !== "phonics-14",
-        ),
-        courses: await db.select().from(schema.courses),
-        courseUnits: await db.select().from(schema.courseUnits),
-        courseItems: await db.select().from(schema.courseItems),
-        customItems: await db.select().from(schema.customItems),
-        customProgress: await db.select().from(schema.customProgress),
-        importBatches: await db.select().from(schema.importBatches),
-      };
+      const { payload, counts } = await collectBackup(ctx, args.localDate);
       return {
         filename: `english-learning-backup-${args.localDate}.json`,
         json: JSON.stringify(payload, null, 2),
-        counts: {
-          wordProgress: wordProgress.length,
-          chunkProgress: chunkProgress.length,
-          patternProgress: patternProgress.length,
-          reviewLog: reviewLog.length,
-        },
+        version: BACKUP_VERSION,
+        counts,
       };
+    },
+  }),
+
+  previewBackup: defineAction({
+    description:
+      "恢复导入预览：解析备份 JSON（旧版无新表字段兼容），返回版本号、导出时间、各表条数与与现有数据的冲突数，不写任何数据。",
+    request: z.object({ json: z.string().min(2).max(30000000) }),
+    response: z.object({
+      version: z.number(),
+      legacy: z.boolean(),
+      exportedAt: z.string(),
+      exportedLocalDate: z.string(),
+      includesSessionState: z.boolean(),
+      totalRows: z.number(),
+      totalConflicts: z.number(),
+      tables: z.array(z.object({
+        key: z.string(), label: z.string(), count: z.number(), conflicts: z.number(),
+      })),
+    }),
+    async handler(ctx, args) {
+      return previewBackup(ctx, args.json);
+    },
+  }),
+
+  restoreBackup: defineAction({
+    description:
+      "恢复导入备份（合并，不删备份里没有的现有行）：恢复前自动快照可整批撤销；strategy=skip 跳过已存在（默认）、overwrite 覆盖已有进度与设置；旧版备份兼容。",
+    request: z.object({
+      json: z.string().min(2).max(30000000),
+      strategy: z.enum(["skip", "overwrite"]).default("skip"),
+      localDate,
+    }),
+    response: z.object({
+      snapshotId: z.string(),
+      version: z.number(),
+      legacy: z.boolean(),
+      inserted: z.number(),
+      overwritten: z.number(),
+      skipped: z.number(),
+      tables: z.array(z.object({
+        key: z.string(), label: z.string(),
+        inserted: z.number(), overwritten: z.number(), skipped: z.number(),
+      })),
+    }),
+    async handler(ctx, args) {
+      return restoreBackup(ctx, args.json, args.strategy, args.localDate);
+    },
+  }),
+
+  undoRestore: defineAction({
+    description: "撤销上次恢复导入：用恢复前自动快照整表替换，回到恢复前原状。",
+    request: z.object({ snapshotId: z.string().min(1).max(80) }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      return undoRestore(ctx, args.snapshotId);
+    },
+  }),
+
+  getLatestBackupSnapshot: defineAction({
+    description: "取最近一份未撤销的恢复前快照（有则界面显示撤销恢复入口）。",
+    request: z.object({}),
+    response: z.object({
+      snapshot: z.object({
+        id: z.string(), label: z.string(), createdAt: z.string(),
+      }).nullable(),
+    }),
+    async handler(ctx) {
+      return { snapshot: await latestBackupSnapshot(ctx) };
     },
   }),
 
   resetProgress: defineAction({
     description:
-      "清空全部学习进度、日志、诊断记录、知识专栏已看/已练状态与弹性计划起始日（保留学习设置与词库本身）。",
+      "清空学习进度与记录：单词/词块/句型/自定义进度、复习日志、诊断、造句、知识专栏、错误日志、阅读记录、主动标记、周复盘调整、任务产出与草稿、阶段评估、单元徽章、会话快照与弹性计划；保留课程结构、自定义词条本体、导入批次与学习设置。",
     request: z.object({ confirm: z.literal(true) }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
-      await db.batch([
-        db.delete(schema.wordProgress),
-        db.delete(schema.chunkProgress),
-        db.delete(schema.patternProgress),
-        db.delete(schema.reviewLog),
-        db.delete(schema.diagnosticResults),
-        db.delete(schema.diagnosticState),
-        db.delete(schema.userSentences),
-        db.delete(schema.diagnosticChunkResults),
-        db.delete(schema.courseLessons),
-        db.delete(schema.courseState),
-        db.delete(schema.moduleProgress),
-        db.delete(schema.customProgress),
-        db.delete(schema.sessionState),
-      ]);
+      // 清空范围由备份注册表驱动（backup.ts TABLE_REGISTRY 的
+      // reset=clear），新增表登记时必须同时决定清空去向。
+      const statements = RESET_CLEAR_TABLES.map((t) => db.delete(t.table));
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -4682,7 +5413,7 @@ export const Actions = {
 
   gradeItem: defineAction({
     description:
-      "统一评分通道：kind=word/chunk/pattern/custom 共用置信调度与日志（忘了 1–3 天/模糊 3–5 天进生词本，记得 30 天起、秒懂 60 天起进熟词本），课程学习与自定义词条走这里，mode 记账来源（learn/review/chunk/pattern/course）。",
+      "统一评分通道：kind=word/chunk/pattern/custom 共用置信调度与日志（忘了 1–3 天/模糊 3–5 天进生词本，记得 30 天起、秒懂 60 天起进熟词本），课程学习与自定义词条走这里，mode 记账来源（learn/review/chunk/pattern/course）。任务课真练习带 taskMeta/taskErrors：产出记 task_outputs 供周复盘，逐题错误进错误日志，写作产出扫描点亮主动词。",
     request: z.object({
       kind: z.enum(["word", "chunk", "pattern", "custom"]),
       id: z.string().min(1).max(80),
@@ -4690,8 +5421,22 @@ export const Actions = {
       mode: z.enum(["learn", "review", "chunk", "pattern", "course"]).default("course"),
       depth: z.enum(["D1", "D2", "D3"]).optional(),
       responseMs: z.number().int().min(0).max(3600000).optional(),
-      sentence: z.string().max(500).optional(),
+      sentence: z.string().max(4000).optional(),
       requeue: z.boolean().optional(),
+      spokeCorrect: z.boolean().optional(),
+      mistakes: z.array(z.enum(["choose", "spell", "read", "write"])).max(4).optional(),
+      taskMeta: z.object({
+        type: z.enum(["shadowing", "speaking", "writing", "phonics", "confusable", "longSentence", "listening", "generic", "morphology", "sentence", "passage", "dialogue", "reading", "syntax", "function", "connectors"]),
+        seconds: z.number().int().min(0).max(86400).optional(),
+        words: z.number().int().min(0).max(10000).optional(),
+        sentences: z.number().int().min(0).max(1000).optional(),
+        checklist: z.array(z.string().max(60)).max(12).optional(),
+      }).optional(),
+      taskErrors: z.array(z.object({
+        errorType: z.enum(["phonics", "confusable", "longSentence", "speaking", "writing", "task", "morphology", "sentence", "passage", "dialogue", "reading", "listening", "syntax", "function", "connectors"]),
+        wrongText: z.string().max(300),
+        correctText: z.string().max(300),
+      })).max(8).optional(),
       localDate,
       tzOffsetMinutes,
     }),
@@ -4703,6 +5448,133 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       return gradeItemCore(ctx, args);
+    },
+  }),
+
+  getTaskDraft: defineAction({
+    description:
+      "取任务条目的未结算草稿与上次产出（旧作重写对照）：草稿含文本与自查勾选，上次产出含日期/词数/文本；都没有返回 null。",
+    request: z.object({ itemId: z.string().min(1).max(80) }),
+    response: z.object({
+      draft: z.object({
+        text: z.string(), checklist: z.array(z.string()), updatedAt: z.string(),
+      }).nullable(),
+      lastDone: z.object({
+        text: z.string(), words: z.number(), sentences: z.number(),
+        seconds: z.number(), localDate: z.string(),
+      }).nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.taskOutputs)
+        .where(eq(schema.taskOutputs.itemId, args.itemId))
+        .orderBy(desc(schema.taskOutputs.id));
+      const draft = rows.find((r) => r.status === "draft");
+      const done = rows.find((r) => r.status === "done" && r.text.trim());
+      let checklist: string[] = [];
+      try {
+        const parsed = JSON.parse(draft?.checklistJson ?? "[]") as unknown;
+        if (Array.isArray(parsed)) checklist = parsed.filter((v): v is string => typeof v === "string");
+      } catch { /* 草稿勾选损坏则当未勾 */ }
+      return {
+        draft: draft
+          ? { text: draft.text, checklist, updatedAt: draft.updatedAt.toISOString() }
+          : null,
+        lastDone: done
+          ? {
+              text: done.text, words: done.words, sentences: done.sentences,
+              seconds: done.seconds, localDate: done.localDate,
+            }
+          : null,
+      };
+    },
+  }),
+
+  saveTaskDraft: defineAction({
+    description:
+      "自动保存任务草稿（写作/通用产出文本与自查勾选，每条目一份，结算后自动清除）；空文本且无勾选则删草稿。",
+    request: z.object({
+      itemId: z.string().min(1).max(80),
+      taskType: z.enum(["shadowing", "speaking", "writing", "phonics", "confusable", "longSentence", "listening", "generic", "morphology", "sentence", "passage", "dialogue", "reading", "syntax", "function", "connectors"]),
+      text: z.string().max(4000),
+      checklist: z.array(z.string().max(60)).max(12).default([]),
+      localDate,
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const existing = (await db
+        .select()
+        .from(schema.taskOutputs)
+        .where(and(
+          eq(schema.taskOutputs.itemId, args.itemId),
+          eq(schema.taskOutputs.status, "draft"),
+        )))[0];
+      if (!args.text.trim() && args.checklist.length === 0) {
+        if (existing) {
+          await db.delete(schema.taskOutputs).where(eq(schema.taskOutputs.id, existing.id));
+        }
+        return { ok: true };
+      }
+      const now = new Date();
+      const values = {
+        itemId: args.itemId, taskType: args.taskType, status: "draft" as const,
+        text: args.text, checklistJson: JSON.stringify(args.checklist),
+        localDate: args.localDate, updatedAt: now,
+      };
+      if (existing) {
+        await db.update(schema.taskOutputs).set(values).where(eq(schema.taskOutputs.id, existing.id));
+      } else {
+        await db.insert(schema.taskOutputs).values({ ...values, createdAt: now });
+      }
+      return { ok: true };
+    },
+  }),
+
+  getSkillFlowState: defineAction({
+    description:
+      "技能流程脚手架状态：按阅读/听力/口语/写作/造句/功能词/连接词/通用八链统计历史完成次数与未解决错题，算脚手架渐隐档位（0 完整/1 半隐/2 自立，完成≥3 半隐、≥8 且错题≤2 自立、错题≥4 不升档）；材料轮换与支架撤除都由它驱动，用户不选难度。只读不记账。",
+    request: z.object({}),
+    response: z.object({
+      chains: z.array(
+        z.object({
+          chain: z.string(),
+          done: z.number(),
+          unresolvedErrors: z.number(),
+          scaffold: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const outputs = await db.select().from(schema.taskOutputs);
+      const errors = await db.select().from(schema.errorLog);
+      const done = new Map<string, number>();
+      for (const row of outputs) {
+        if (row.status !== "done") continue;
+        const chain = chainForTaskType(row.taskType);
+        if (chain) done.set(chain, (done.get(chain) ?? 0) + 1);
+      }
+      const unresolved = new Map<string, number>();
+      for (const row of errors) {
+        if (row.resolved !== 0) continue;
+        const chain = chainForErrorType(row.errorType);
+        if (chain) unresolved.set(chain, (unresolved.get(chain) ?? 0) + 1);
+      }
+      return {
+        chains: SKILL_CHAINS.map((chain) => {
+          const d = done.get(chain) ?? 0;
+          const e = unresolved.get(chain) ?? 0;
+          return {
+            chain,
+            done: d,
+            unresolvedErrors: e,
+            scaffold: scaffoldLevel(d, e),
+          };
+        }),
+      };
     },
   }),
 
@@ -4767,6 +5639,61 @@ export const Actions = {
         .from(schema.sessionState)
         .where(eq(schema.sessionState.key, args.key));
       const row = rows[0];
+      // 恢复校验：会话指向的课程已删则清掉不恢复（批3）。
+      if (row) {
+        let staleCourseId: string | null = null;
+        const five = args.key.match(/^five-course-(.+)-(course|global)-v2$/);
+        if (five?.[1]) staleCourseId = five[1];
+        if (!staleCourseId) {
+          try {
+            const parsed = JSON.parse(row.stateJson) as Record<string, unknown>;
+            const scope = parsed.scope as Record<string, unknown> | undefined;
+            const cid = (parsed.courseId as string) ?? (scope?.courseId as string) ?? null;
+            if (cid) staleCourseId = cid;
+          } catch { /* 非 JSON 快照原样返回 */ }
+        }
+        if (staleCourseId) {
+          const courseRow = (await db.select().from(schema.courses)
+            .where(eq(schema.courses.id, staleCourseId)))[0];
+          if (!courseRow) {
+            await db.delete(schema.sessionState).where(eq(schema.sessionState.key, args.key));
+            return { stateJson: null, updatedAt: null };
+          }
+          // 五步会话恢复校验条目仍在课内（批3）：已删条目过滤，
+          // 当前条目被删则前进到下一条，全删则清会话。
+          if (five) {
+            try {
+              const parsed = JSON.parse(row.stateJson) as {
+                entries?: { item?: { kind?: string; id?: string }; flow?: { completedGrade?: string | null } }[];
+                index?: number; viewingIndex?: number | null;
+              };
+              if (Array.isArray(parsed.entries)) {
+                const refs = await courseRefs(ctx, courseRow);
+                const inCourse = new Set(refs.map((r) => `${r.kind}:${r.itemId}`));
+                const kept = parsed.entries.filter((e) =>
+                  e.flow?.completedGrade || inCourse.has(`${e.item?.kind}:${e.item?.id}`));
+                if (kept.length === 0) {
+                  await db.delete(schema.sessionState).where(eq(schema.sessionState.key, args.key));
+                  return { stateJson: null, updatedAt: null };
+                }
+                if (kept.length !== parsed.entries.length) {
+                  const oldIndex = parsed.index ?? 0;
+                  const removedBefore = parsed.entries.slice(0, oldIndex)
+                    .filter((e) => !kept.includes(e)).length;
+                  parsed.entries = kept;
+                  parsed.index = Math.min(Math.max(0, oldIndex - removedBefore), kept.length - 1);
+                  parsed.viewingIndex = null;
+                  const stateJson = JSON.stringify(parsed);
+                  await db.update(schema.sessionState)
+                    .set({ stateJson, updatedAt: new Date() })
+                    .where(eq(schema.sessionState.key, args.key));
+                  return { stateJson, updatedAt: new Date().toISOString() };
+                }
+              }
+            } catch { /* 快照损坏交客户端失效处理 */ }
+          }
+        }
+      }
       return {
         stateJson: row?.stateJson ?? null,
         updatedAt: row ? row.updatedAt.toISOString() : null,
@@ -5000,6 +5927,9 @@ export const Actions = {
         total: z.number(),
       }),
       truncated: z.boolean(),
+      queueCount: z.number(),
+      batchCount: z.number(),
+      remainingAfterBatch: z.number(),
       items: z.array(
         z.object({
           kind: z.string(),
@@ -5028,6 +5958,10 @@ export const Actions = {
           facet: z.string(),
           note: z.string().nullable(),
           unitTitle: z.string(),
+          itemType: z.string().nullable(),
+          taskType: z.string().nullable(),
+          skillChain: z.string().nullable(),
+          payloadJson: z.string().nullable(),
           isNew: z.boolean(),
           suggestedDepth: z.string(),
           progress: progressShape.nullable(),
@@ -5056,6 +5990,7 @@ export const Actions = {
         const seen = new Set<string>();
         refs = [];
         for (const ref of courseRefList) {
+          if (isReferenceRef(ref, maps)) continue;
           const key = `${ref.kind}:${ref.itemId}`;
           if (seen.has(key)) continue;
           seen.add(key);
@@ -5074,7 +6009,7 @@ export const Actions = {
             .filter(([, row]) => inBucket(row))
             .map(([id]): Ref => ({ kind: "pattern", itemId: id })),
           ...[...maps.custom.entries()]
-            .filter(([, row]) => inBucket(row))
+            .filter(([id, row]) => inBucket(row) && !isReferenceItemType(maps.customItems.get(id)?.itemType))
             .map(([id]): Ref => ({ kind: "custom", itemId: id })),
         ];
       }
@@ -5140,6 +6075,22 @@ export const Actions = {
           facet: display.facet,
           note: null,
           unitTitle: isToday ? "今日到期" : `${args.date} 到期 · 提前练习`,
+          itemType:
+            ref.kind === "custom"
+              ? (maps.customItems.get(ref.itemId)?.itemType ?? null)
+              : null,
+          taskType:
+            ref.kind === "custom"
+              ? (maps.customItems.get(ref.itemId)?.taskType ?? null)
+              : null,
+          skillChain:
+            ref.kind === "custom"
+              ? (maps.customItems.get(ref.itemId)?.skillChain ?? null)
+              : null,
+          payloadJson:
+            ref.kind === "custom"
+              ? sanitizePayload(maps.customItems.get(ref.itemId)?.payloadJson ?? null)
+              : null,
           isNew: false,
           suggestedDepth:
             row && "depth" in row && typeof row.depth === "string"
@@ -5159,6 +6110,9 @@ export const Actions = {
         isToday,
         counts,
         truncated: refs.length > 120,
+        queueCount: queue.length,
+        batchCount: refs.length > 0 ? Math.ceil(refs.length / 80) : 0,
+        remainingAfterBatch: Math.max(0, refs.length - queue.length),
         items,
         queue,
       };
@@ -5177,6 +6131,7 @@ export const Actions = {
           title: z.string(),
           total: z.number(),
           learned: z.number(),
+          reference: z.number(),
         }),
       ),
     }),
@@ -5186,7 +6141,7 @@ export const Actions = {
       const maps = await loadProgressMaps(ctx);
       const unitMap = new Map<
         string,
-        { id: string; title: string; total: number; learned: number }
+        { id: string; title: string; total: number; learned: number; reference: number }
       >();
       for (const ref of refs) {
         const unit = unitMap.get(ref.unitId) ?? {
@@ -5194,11 +6149,16 @@ export const Actions = {
           title: ref.unitTitle,
           total: 0,
           learned: 0,
+          reference: 0,
         };
-        unit.total += 1;
-        const row = progressOf(ref, maps);
-        if (row && (row.reps > 0 || row.familiarity === "known")) {
-          unit.learned += 1;
+        if (isReferenceRef(ref, maps)) {
+          unit.reference += 1;
+        } else {
+          unit.total += 1;
+          const row = progressOf(ref, maps);
+          if (row && (row.reps > 0 || row.familiarity === "known")) {
+            unit.learned += 1;
+          }
         }
         unitMap.set(ref.unitId, unit);
       }
@@ -5261,6 +6221,7 @@ export const Actions = {
           total: z.number(),
           learned: z.number(),
           due: z.number(),
+          reference: z.number(),
         }),
       ),
       selectedUnitId: z.string(),
@@ -5279,9 +6240,21 @@ export const Actions = {
           starred: z.boolean(),
           learned: z.boolean(),
           dueAt: z.string().nullable(),
+          itemType: z.string().nullable(),
+          taskType: z.string().nullable(),
+          skillChain: z.string().nullable(),
+          articleId: z.string().nullable(),
         }),
       ),
       importBatchId: z.string().nullable(),
+      baseRepair: z.object({
+        customRefs: z.number(),
+        matchable: z.number(),
+        meaningOverrides: z.number(),
+        examples: z.array(
+          z.object({ term: z.string(), matchedTitle: z.string(), via: z.string() }),
+        ),
+      }),
     }),
     async handler(ctx, args) {
       const course = await getCourseRow(ctx, args.courseId);
@@ -5289,18 +6262,36 @@ export const Actions = {
       const maps = await loadProgressMaps(ctx);
       const dueBefore = dueBeforeFor(args.localDate, args.tzOffsetMinutes);
       const summary = summarizeRefs(refs, maps, course.dailyAmount, args.localDate, dueBefore);
-      const unitMap = new Map<string, { id: string; title: string; total: number; learned: number; due: number }>();
+      const unitMap = new Map<string, { id: string; title: string; total: number; learned: number; due: number; reference: number }>();
+      // 自定义课空单元也显示（新建空课的默认单元可改名/追加落点）。
+      if (course.type === "custom") {
+        const dbUnits = await ctx.db<typeof schema>()
+          .select()
+          .from(schema.courseUnits)
+          .where(eq(schema.courseUnits.courseId, course.id))
+          .orderBy(asc(schema.courseUnits.sortOrder));
+        for (const u of dbUnits) {
+          unitMap.set(u.id, { id: u.id, title: u.title, total: 0, learned: 0, due: 0, reference: 0 });
+        }
+      }
       for (const ref of refs) {
         const unit = unitMap.get(ref.unitId) ?? {
-          id: ref.unitId, title: ref.unitTitle, total: 0, learned: 0, due: 0,
+          id: ref.unitId, title: ref.unitTitle, total: 0, learned: 0, due: 0, reference: 0,
         };
-        unit.total += 1;
-        const p = progressOf(ref, maps);
-        if (p && (p.reps > 0 || p.familiarity === "known")) unit.learned += 1;
-        if (isDue(p, dueBefore)) unit.due += 1;
+        if (isReferenceRef(ref, maps)) {
+          unit.reference += 1;
+        } else {
+          unit.total += 1;
+          const p = progressOf(ref, maps);
+          if (isLearnedRef(ref, maps)) unit.learned += 1;
+          if (isDue(p, dueBefore)) unit.due += 1;
+        }
         unitMap.set(ref.unitId, unit);
       }
-      const units = [...unitMap.values()];
+      // 有内容的课不显示空单元（旧方法单元等）；空课保留默认单元。
+      const units = [...unitMap.values()].filter(
+        (u) => refs.length === 0 || u.total > 0 || u.reference > 0,
+      );
       // 默认选第一个还有未学条目的单元（同步推进的当前单元）
       const defaultUnit =
         units.find((u) => u.learned < u.total)?.id ?? units[0]?.id ?? "";
@@ -5323,8 +6314,32 @@ export const Actions = {
           familiarity: p?.familiarity ?? null,
           confidence: confidenceOf(p),
           starred: (p?.starred ?? 0) !== 0,
-          learned: Boolean(p && (p.reps > 0 || p.familiarity === "known")),
+          learned: isLearnedRef(ref, maps),
           dueAt: p?.dueAt ? p.dueAt.toISOString() : null,
+          itemType:
+            ref.kind === "custom"
+              ? (maps.customItems.get(ref.itemId)?.itemType ?? null)
+              : null,
+          taskType:
+            ref.kind === "custom"
+              ? (maps.customItems.get(ref.itemId)?.taskType ?? null)
+              : null,
+          skillChain:
+            ref.kind === "custom"
+              ? (maps.customItems.get(ref.itemId)?.skillChain ?? null)
+              : null,
+          articleId: (() => {
+            const payloadJson = ref.kind === "custom"
+              ? maps.customItems.get(ref.itemId)?.payloadJson
+              : null;
+            if (!payloadJson) return null;
+            try {
+              const payload = JSON.parse(payloadJson) as { articleId?: string };
+              return payload.articleId ?? null;
+            } catch {
+              return null;
+            }
+          })(),
         });
       }
       const db = ctx.db<typeof schema>();
@@ -5334,12 +6349,21 @@ export const Actions = {
         .where(eq(schema.importBatches.courseId, course.id))
         .orderBy(desc(schema.importBatches.createdAt));
       const batch = batches.find((b) => b.undone === 0);
+      const repairPlan = course.type === "custom"
+        ? await courseBaseRepairPlan(ctx, course.id)
+        : { customRefs: 0, matchable: 0, meaningOverrides: 0, examples: [] };
       return {
         course: courseOut(course, summary),
         units,
         selectedUnitId,
         items,
         importBatchId: batch?.id ?? null,
+        baseRepair: {
+          customRefs: repairPlan.customRefs,
+          matchable: repairPlan.matchable,
+          meaningOverrides: repairPlan.meaningOverrides,
+          examples: repairPlan.examples,
+        },
       };
     },
   }),
@@ -5419,7 +6443,7 @@ export const Actions = {
 
   deleteCourse: defineAction({
     description:
-      "删除自定义课程：只删课程与引用，不删全局进度与自定义词条。内置课程请用归档。",
+      "删除自定义课程：只删课程与引用，不删全局进度与自定义词条，并写删除墓碑（自动导入/重构默认不复活，显式重建技能课或手动导入同名课才清除）。内置课程请用归档。",
     request: z.object({ courseId: z.string().min(1).max(80) }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
@@ -5427,6 +6451,8 @@ export const Actions = {
       if (course.type === "builtin") throw new Error("内置课程不能删除，可以归档");
       const db = ctx.db<typeof schema>();
       const settings = await loadSettings(ctx);
+      // 删除墓碑：自动导入/重构默认不复活，显式重建/手动导入才清除。
+      await recordCourseTombstone(ctx, course);
       await db.batch([
         db.delete(schema.courseItems).where(eq(schema.courseItems.courseId, course.id)),
         db.delete(schema.courseUnits).where(eq(schema.courseUnits.courseId, course.id)),
@@ -5438,6 +6464,7 @@ export const Actions = {
           .set({ currentCourseId: null, updatedAt: new Date() })
           .where(eq(schema.settings.id, 1));
       }
+      await clearCourseSessions(ctx, [course.id]);
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -5486,6 +6513,11 @@ export const Actions = {
       dailyAmount: z.number(),
       dueInCourse: z.number(),
       dueGlobal: z.number(),
+      todayNewLearned: z.number(),
+      remainingNew: z.number(),
+      queueDue: z.number(),
+      dueBatches: z.number(),
+      loadPlan: loadPlanShape,
       items: z.array(
         z.object({
           kind: z.string(),
@@ -5502,6 +6534,10 @@ export const Actions = {
           facet: z.string(),
           note: z.string().nullable(),
           unitTitle: z.string(),
+          itemType: z.string().nullable(),
+          taskType: z.string().nullable(),
+          skillChain: z.string().nullable(),
+          payloadJson: z.string().nullable(),
           isNew: z.boolean(),
           suggestedDepth: z.string(),
           progress: progressShape.nullable(),
@@ -5511,12 +6547,22 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const course = await getCourseRow(ctx, args.courseId);
-      const refs = await courseRefs(ctx, course);
+      const allRefs = await courseRefs(ctx, course);
+      const seenRefKeys = new Set<string>();
+      const refs = allRefs.filter((r) => {
+        const k = `${r.kind}:${r.itemId}`;
+        if (seenRefKeys.has(k)) return false;
+        seenRefKeys.add(k);
+        return true;
+      });
       const maps = await loadProgressMaps(ctx);
       const db = ctx.db<typeof schema>();
       const dueBefore = dueBeforeFor(args.localDate, args.tzOffsetMinutes);
       const inCourse = new Set(refs.map((r) => `${r.kind}:${r.itemId}`));
-      const dueRefs = refs.filter((r) => isDue(progressOf(r, maps), dueBefore));
+      // 查阅条目（rule/root）不进学习队列、不计每日量。
+      const dueRefs = refs.filter(
+        (r) => !isReferenceRef(r, maps) && isDue(progressOf(r, maps), dueBefore),
+      );
       // 全局到期（不在本课）：可选排在最前
       const globalDue: CourseRef[] = [];
       if (args.onlyCourseReview === false) {
@@ -5528,7 +6574,11 @@ export const Actions = {
         for (const [id, p] of maps.word) pushGlobal("word", String(id), p);
         for (const [id, p] of maps.chunk) pushGlobal("chunk", id, p);
         for (const [id, p] of maps.pattern) pushGlobal("pattern", id, p);
-        for (const [id, p] of maps.custom) pushGlobal("custom", id, p);
+        for (const [id, p] of maps.custom) {
+          if (!isReferenceItemType(maps.customItems.get(id)?.itemType)) {
+            pushGlobal("custom", id, p);
+          }
+        }
         globalDue.sort(
           (a, b) =>
             (progressOf(a, maps)?.dueAt?.getTime() ?? 0) -
@@ -5536,6 +6586,8 @@ export const Actions = {
         );
       }
       let fresh = refs.filter((r) => {
+        if (isReferenceRef(r, maps)) return false;
+        if (isLearnedRef(r, maps)) return false;
         const p = progressOf(r, maps);
         return !p || (p.reps === 0 && p.familiarity !== "known");
       });
@@ -5543,10 +6595,23 @@ export const Actions = {
         const currentUnit = fresh[0]?.unitId;
         fresh = fresh.filter((r) => r.unitId === currentUnit);
       }
-      const freshLimit = args.limit ?? course.dailyAmount;
+      // 负荷联动：复习日/到期过载只调今日新词临时量，不改每日量；
+      // 显式 limit 视为调用方明确要的量，不受联动下调。
+      const settings = await loadSettings(ctx);
+      const loadPlan = dailyLoadPlan({
+        localDate: args.localDate,
+        reviewWeekday: settings.reviewWeekday ?? null,
+        loadOverrideDate: settings.loadOverrideDate ?? null,
+        dailyAmount: course.dailyAmount,
+        freshAvailable: fresh.length,
+        due: dueRefs.length,
+        reviewCap: settings.reviewCap,
+      });
+      const todayNewLearned = await firstLearnedToday(ctx, refs, args.localDate);
+      const remainingNew = Math.max(0, loadPlan.plannedNew - todayNewLearned);
+      const freshLimit = args.limit ?? remainingNew;
       // 单组复习上限（默认 40）：一组队列里到期项（全局+本课）封顶，
       // 超出的到期项留到下一组，不再一组塞满。
-      const settings = await loadSettings(ctx);
       const dueBudget = Math.max(1, settings.reviewCap);
       const globalPicked = globalDue.slice(0, dueBudget);
       const courseDuePicked = dueRefs.slice(
@@ -5582,6 +6647,22 @@ export const Actions = {
           facet: display.facet,
           note: ref.note,
           unitTitle: ref.unitTitle,
+          itemType:
+            ref.kind === "custom"
+              ? (maps.customItems.get(ref.itemId)?.itemType ?? null)
+              : null,
+          taskType:
+            ref.kind === "custom"
+              ? (maps.customItems.get(ref.itemId)?.taskType ?? null)
+              : null,
+          skillChain:
+            ref.kind === "custom"
+              ? (maps.customItems.get(ref.itemId)?.skillChain ?? null)
+              : null,
+          payloadJson:
+            ref.kind === "custom"
+              ? sanitizePayload(maps.customItems.get(ref.itemId)?.payloadJson ?? null)
+              : null,
           isNew,
           suggestedDepth:
             p && "depth" in p && typeof p.depth === "string"
@@ -5597,13 +6678,23 @@ export const Actions = {
         });
       }
       const dueGlobal =
-        [...maps.word.values(), ...maps.chunk.values(), ...maps.pattern.values(), ...maps.custom.values()]
-          .filter((p) => isDue(p, dueBefore)).length;
+        [...maps.word.values(), ...maps.chunk.values(), ...maps.pattern.values()]
+          .filter((p) => isDue(p, dueBefore)).length +
+        [...maps.custom.entries()].filter(
+          ([id, p]) =>
+            isDue(p, dueBefore) &&
+            !isReferenceItemType(maps.customItems.get(id)?.itemType),
+        ).length;
       return {
         courseName: course.name,
         dailyAmount: course.dailyAmount,
         dueInCourse: dueRefs.length,
         dueGlobal,
+        todayNewLearned,
+        remainingNew,
+        queueDue: globalPicked.length + courseDuePicked.length,
+        dueBatches: Math.ceil((globalDue.length + dueRefs.length) / dueBudget) || 0,
+        loadPlan,
         items,
       };
     },
@@ -5622,8 +6713,18 @@ export const Actions = {
       courseId: z.string(),
       courseName: z.string(),
       todayNew: z.number(),
+      todayNewLearned: z.number(),
       due: z.number(),
+      queueDue: z.number(),
+      queueTotal: z.number(),
+      dueBatches: z.number(),
+      taskTotal: z.number(),
+      emptyReason: z.string(),
+      activeCourseCount: z.number(),
+      otherActiveDaily: z.number(),
       todayLearned: z.number(),
+      loadPlan: loadPlanShape,
+      reviewWeekday: z.number().nullable(),
       forecast30: z.array(
         z.object({
           date: z.string(),
@@ -5643,6 +6744,7 @@ export const Actions = {
       const summary = summarizeRefs(refs, maps, course.dailyAmount, args.localDate, dueBefore);
       // 今日新词与 getCourseQueue 同一取法，保证任务行数字与点开的队列一致。
       let fresh = refs.filter((r) => {
+        if (isReferenceRef(r, maps)) return false;
         const p = progressOf(r, maps);
         return !p || (p.reps === 0 && p.familiarity !== "known");
       });
@@ -5650,7 +6752,18 @@ export const Actions = {
         const currentUnit = fresh[0]?.unitId;
         fresh = fresh.filter((r) => r.unitId === currentUnit);
       }
-      const todayNew = Math.min(course.dailyAmount, fresh.length);
+      const settings = await loadSettings(ctx);
+      const loadPlan = dailyLoadPlan({
+        localDate: args.localDate,
+        reviewWeekday: settings.reviewWeekday ?? null,
+        loadOverrideDate: settings.loadOverrideDate ?? null,
+        dailyAmount: course.dailyAmount,
+        freshAvailable: fresh.length,
+        due: summary.due,
+        reviewCap: settings.reviewCap,
+      });
+      const todayNewLearned = await firstLearnedToday(ctx, refs, args.localDate);
+      const todayNew = Math.max(0, loadPlan.plannedNew - todayNewLearned);
       // 今日已学：本课条目今日五步结算（首学/复习/课程/词块/句型）去重。
       const inCourse = new Set(refs.map((r) => `${r.kind}:${r.itemId}`));
       const db = ctx.db<typeof schema>();
@@ -5669,6 +6782,7 @@ export const Actions = {
       const seen = new Set<string>();
       const dueRows: { kind: string; dueLocalDate: string }[] = [];
       for (const ref of refs) {
+        if (isReferenceRef(ref, maps)) continue;
         const key = `${ref.kind}:${ref.itemId}`;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -5695,12 +6809,33 @@ export const Actions = {
           custom: inDay.filter((r) => r.kind === "custom").length,
         };
       });
+      const queueDue = Math.min(summary.due, Math.max(1, settings.reviewCap));
+      const taskTotal = todayNew + summary.due;
+      const allCourses = await db.select().from(schema.courses);
+      const activeCourses = allCourses.filter((c) => c.active !== 0 && c.archived === 0 && c.courseRole === "course");
+      const emptyReason = taskTotal > 0 ? ""
+        : loadPlan.isReviewDay && !loadPlan.overridden ? "今天是复习日，且本课没有到期复习"
+        : course.dailyAmount <= 0 ? "本课每日量为 0，先去课程详情调每日量"
+        : summary.total === 0 ? "本课还没有条目，先查词添加或导入材料"
+        : summary.remaining <= 0 ? "本课已学完且没有到期复习"
+        : todayNewLearned >= loadPlan.plannedNew && loadPlan.plannedNew > 0 ? `今日新词 ${loadPlan.plannedNew} 条已学完，明天继续`
+        : loadPlan.reason || "今天本课没有新词和到期复习";
       return {
         courseId: course.id,
         courseName: course.name,
         todayNew,
+        todayNewLearned,
         due: summary.due,
+        queueDue,
+        queueTotal: todayNew + queueDue,
+        dueBatches: summary.due > 0 ? Math.ceil(summary.due / Math.max(1, settings.reviewCap)) : 0,
+        taskTotal,
+        emptyReason,
+        activeCourseCount: activeCourses.length,
+        otherActiveDaily: activeCourses.filter((c) => c.id !== course.id).reduce((a, c) => a + c.dailyAmount, 0),
         todayLearned: learnedToday.size,
+        loadPlan,
+        reviewWeekday: settings.reviewWeekday ?? null,
         forecast30,
       };
     },
@@ -5708,9 +6843,13 @@ export const Actions = {
 
   createCustomCourse: defineAction({
     description:
-      "新建一门我的课程（可同时把词库详情里的一条加入）：只写课程与引用，不动全局进度。词库详情「加入课程」无现成课程时用。",
+      "新建一门我的课程（命名建空课，可同时把词库详情里的一条加入）：只写课程、默认单元与引用，不动全局进度；active=false 时不加入在学不计负荷，之后课内查词添加（底座为主），或导入材料/词表匹配追加。组课请用 createBaseCourse。",
     request: z.object({
       name: z.string().trim().min(1).max(60),
+      courseType: z
+        .enum(["vocabulary", "chunk", "sentence", "passage", "dialogue", "mixed", "skill"])
+        .default("vocabulary"),
+      active: z.boolean().default(true),
       item: z
         .object({
           kind: z.enum(["word", "chunk", "pattern", "custom"]),
@@ -5729,36 +6868,312 @@ export const Actions = {
         name: args.name,
         type: "custom",
         builtinKey: null,
+        sourceKind: "snapshot",
         coverColor: "blue",
         coverIcon: "book",
         dailyAmount: 12,
         mode: "quota",
+        courseType: args.courseType,
+        skillChain: args.courseType === "skill" ? "generic" : null,
         sortOrder: rows.length + 100,
         archived: 0,
-        active: 1,
+        active: args.active ? 1 : 0,
         createdAt: now,
         updatedAt: now,
       });
+      // 空课也建默认单元：详情可改单元名，词库加入/导入追加有落点。
+      const unitId = `${courseId}-unit-1`;
+      await db.insert(schema.courseUnits).values({
+        id: unitId,
+        courseId,
+        title: "未分组",
+        sortOrder: 0,
+      });
       let added = false;
       if (args.item) {
-        const unitId = `${courseId}-unit-1`;
-        await db.insert(schema.courseUnits).values({
-          id: unitId,
-          courseId,
-          title: "未分组",
-          sortOrder: 0,
-        });
         await db.insert(schema.courseItems).values({
           courseId,
           unitId,
           kind: args.item.kind,
           itemId: args.item.itemId,
           sortOrder: 0,
-        });
+        }).onConflictDoNothing();
         added = true;
       }
+      // 同名新建清墓碑（批3）：显式建课即复活意愿。
+      await clearCourseTombstones(ctx, [args.name]);
       ctx.invalidateQueries();
       return { courseId, added };
+    },
+  }),
+
+  previewBaseCourse: defineAction({
+    description:
+      "底座组课预览（主路，只读）：筛选条件只决定浏览范围，默认只收搜索勾选 picked，rule.useFilter 为真（整包加入/预设包）才把符合条件的整包并入总数；返回合计总数、符合条件整包条数与构成、勾选额外/已在包内拆解、已学数、前 60 条清单（已学/已在包内标示）与主题类别筛选项。可传 packRule 给搜索结果标示已在整包内。底座有的不导入，只建引用。",
+    request: z.object({
+      rule: baseRuleSchema,
+      // 已加入整包的规则（搜索预览用）：样本行据此标示已在包内。
+      packRule: baseRuleSchema.optional(),
+    }),
+    response: z.object({
+      total: z.number(),
+      filterTotal: z.number(),
+      filterCounts: z.object({
+        word: z.number(),
+        chunk: z.number(),
+        pattern: z.number(),
+      }),
+      pickedExtra: z.number(),
+      pickedInPack: z.array(z.string()),
+      excludedApplied: z.number(),
+      learned: z.number(),
+      counts: z.object({
+        word: z.number(),
+        chunk: z.number(),
+        pattern: z.number(),
+      }),
+      summary: z.string(),
+      sample: z.array(
+        z.object({
+          kind: z.enum(["word", "chunk", "pattern"]),
+          itemId: z.string(),
+          title: z.string(),
+          ipaUk: z.string(),
+          cefr: z.string(),
+          meaningsZh: z.string(),
+          facet: z.string(),
+          valueScore: z.number(),
+          learned: z.boolean(),
+          inPack: z.boolean(),
+        }),
+      ),
+      topics: z.array(
+        z.object({ value: z.string(), label: z.string(), count: z.number() }),
+      ),
+      categories: z.array(
+        z.object({ value: z.string(), count: z.number() }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const rule = normalizeBaseRule(args.rule);
+      const result = await evaluateBaseRule(ctx, rule);
+      let sample = result.sample;
+      let pickedInPack = rule.useFilter ? result.pickedInFilter : [];
+      if (args.packRule) {
+        const packRule = normalizeBaseRule(args.packRule);
+        if (packRule.useFilter) {
+          const pack = await evaluateBaseRule(ctx, packRule, undefined, 0);
+          const packKeys = new Set(
+            pack.refs.map((ref) => `${ref.kind}:${ref.itemId}`),
+          );
+          sample = result.sample.map((item) => ({
+            ...item,
+            inPack: packKeys.has(`${item.kind}:${item.itemId}`),
+          }));
+          pickedInPack = rule.picked
+            .map((p) => `${p.kind}:${p.itemId}`)
+            .filter((key) => packKeys.has(key));
+        }
+      }
+      return {
+        total: result.total,
+        filterTotal: result.filterTotal,
+        filterCounts: result.filterCounts,
+        pickedExtra: result.pickedExtra,
+        pickedInPack,
+        excludedApplied: result.excludedApplied,
+        learned: result.learned,
+        counts: result.counts,
+        summary: describeBaseRule(rule),
+        sample,
+        topics: result.topics,
+        categories: result.categories,
+      };
+    },
+  }),
+
+  previewBasePresets: defineAction({
+    description:
+      "底座组课常用包条数（只读）：批量算多条组课规则各自的命中总数，供预设卡点选前明示条数；与 previewBaseCourse 同一筛选口径，不写任何数据。",
+    request: z.object({ rules: z.array(baseRuleSchema).min(1).max(12) }),
+    response: z.object({ totals: z.array(z.number()) }),
+    async handler(ctx, args) {
+      const maps = await loadProgressMaps(ctx);
+      const totals: number[] = [];
+      for (const raw of args.rules) {
+        const result = await evaluateBaseRule(ctx, normalizeBaseRule(raw), maps, 0);
+        totals.push(result.total);
+      }
+      return { totals };
+    },
+  }),
+
+  createBaseCourse: defineAction({
+    description:
+      "从底座组课生成课程（主路）：mode=rule 保存筛选条件为动态规则课（内容随底座/进度更新，口径同内置切片）；mode=snapshot 把当前命中清单固化为引用快照并自动分单元。只建引用不复制词条、不动全局进度；默认不加入在学不抢主线，setCurrent 时设为当前并加入在学。",
+    request: z.object({
+      name: z.string().trim().min(1).max(60),
+      rule: baseRuleSchema,
+      mode: z.enum(["rule", "snapshot"]),
+      dailyAmount: z.number().int().min(1).max(200).default(12),
+      setCurrent: z.boolean().default(false),
+    }),
+    response: z.object({
+      courseId: z.string(),
+      total: z.number(),
+      learned: z.number(),
+      units: z.number(),
+      isRule: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const rule = normalizeBaseRule(args.rule);
+      const result = await evaluateBaseRule(ctx, rule, undefined, 0);
+      if (result.total === 0) {
+        throw new Error("当前条件没有命中条目，放宽筛选或先勾选几条再生成");
+      }
+      if (args.mode === "snapshot" && result.total > 5000) {
+        throw new Error(
+          `快照课命中 ${result.total} 条太多了：加条件/设上限收窄，或改用规则课（动态生成不限量）`,
+        );
+      }
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      const courseId = `course-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const rows = await db.select({ sortOrder: schema.courses.sortOrder }).from(schema.courses);
+      const maxSort = rows.reduce((m, r) => Math.max(m, r.sortOrder), 0);
+      const courseType =
+        rule.kinds.length === 1 && rule.kinds[0] === "word"
+          ? "vocabulary"
+          : rule.kinds.length === 1 && rule.kinds[0] === "chunk"
+            ? "chunk"
+            : "mixed";
+      await db.insert(schema.courses).values({
+        id: courseId,
+        name: args.name,
+        type: "custom",
+        builtinKey: null,
+        courseType,
+        sourceKind: args.mode === "rule" ? "rule" : "snapshot",
+        ruleJson: args.mode === "rule" ? JSON.stringify(rule) : null,
+        courseRole: "course",
+        coverColor: "blue",
+        coverIcon: "layers",
+        dailyAmount: args.dailyAmount,
+        mode: "quota",
+        sortOrder: maxSort + 1,
+        archived: 0,
+        active: args.setCurrent ? 1 : 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+      let units = 0;
+      if (args.mode === "snapshot") {
+        // 批量多行插入：几千条引用逐条 await 会让生成等十几秒。
+        const unitIds = new Map<string, string>();
+        const unitRows: (typeof schema.courseUnits.$inferInsert)[] = [];
+        for (const ref of result.refs) {
+          if (!unitIds.has(ref.unitId)) {
+            const unitId = `${courseId}-${ref.unitId}`;
+            unitIds.set(ref.unitId, unitId);
+            unitRows.push({
+              id: unitId,
+              courseId,
+              title: ref.unitTitle,
+              sortOrder: unitIds.size - 1,
+            });
+          }
+        }
+        units = unitIds.size;
+        if (unitRows.length > 0) {
+          await db.insert(schema.courseUnits).values(unitRows);
+        }
+        for (let i = 0; i < result.refs.length; i += 200) {
+          await db.insert(schema.courseItems).values(
+            result.refs.slice(i, i + 200).map((ref) => ({
+              courseId,
+              unitId: unitIds.get(ref.unitId) ?? null,
+              kind: ref.kind,
+              itemId: ref.itemId,
+              sortOrder: ref.sortOrder,
+            })),
+          ).onConflictDoNothing();
+        }
+      } else {
+        units = new Set(result.refs.map((r) => r.unitId)).size;
+      }
+      if (args.setCurrent) {
+        await loadSettings(ctx);
+        await db
+          .update(schema.settings)
+          .set({ currentCourseId: courseId, updatedAt: new Date() })
+          .where(eq(schema.settings.id, 1));
+      }
+      await clearCourseTombstones(ctx, [args.name]);
+      ctx.invalidateQueries();
+      return {
+        courseId,
+        total: result.total,
+        learned: result.learned,
+        units,
+        isRule: args.mode === "rule",
+      };
+    },
+  }),
+
+  freezeRuleCourse: defineAction({
+    description:
+      "把规则课转为快照课：把当前动态命中的清单固化为单元+引用，清除筛选条件，之后可查词添加/删条目/导入材料追加；条目与全局进度不变。",
+    request: z.object({ courseId: z.string().min(1).max(80) }),
+    response: z.object({
+      ok: z.boolean(),
+      total: z.number(),
+      units: z.number(),
+    }),
+    async handler(ctx, args) {
+      const course = await getCourseRow(ctx, args.courseId);
+      const rule = parseBaseRule(course.ruleJson);
+      if (!rule) throw new Error("这不是规则课，无需转快照");
+      const refs = await courseRefs(ctx, course);
+      if (refs.length > 5000) {
+        throw new Error(
+          `当前命中 ${refs.length} 条太多了，先在组课时加条件/设上限，或保持规则课`,
+        );
+      }
+      const db = ctx.db<typeof schema>();
+      const unitIds = new Map<string, string>();
+      const unitRows: (typeof schema.courseUnits.$inferInsert)[] = [];
+      for (const ref of refs) {
+        if (!unitIds.has(ref.unitId)) {
+          const unitId = `${course.id}-${ref.unitId}`;
+          unitIds.set(ref.unitId, unitId);
+          unitRows.push({
+            id: unitId,
+            courseId: course.id,
+            title: ref.unitTitle,
+            sortOrder: unitIds.size - 1,
+          });
+        }
+      }
+      if (unitRows.length > 0) {
+        await db.insert(schema.courseUnits).values(unitRows);
+      }
+      for (let i = 0; i < refs.length; i += 200) {
+        await db.insert(schema.courseItems).values(
+          refs.slice(i, i + 200).map((ref) => ({
+            courseId: course.id,
+            unitId: unitIds.get(ref.unitId) ?? null,
+            kind: ref.kind,
+            itemId: ref.itemId,
+            sortOrder: ref.sortOrder,
+          })),
+        ).onConflictDoNothing();
+      }
+      await db
+        .update(schema.courses)
+        .set({ ruleJson: null, sourceKind: "snapshot", updatedAt: new Date() })
+        .where(eq(schema.courses.id, course.id));
+      ctx.invalidateQueries();
+      return { ok: true, total: refs.length, units: unitIds.size };
     },
   }),
 
@@ -5769,6 +7184,8 @@ export const Actions = {
       courseId: z.string().min(1).max(80),
       kind: z.enum(["word", "chunk", "pattern", "custom"]),
       itemId: z.string().min(1).max(80),
+      // 指定落入单元（删条目撤销恢复原单元用）；缺省落最后一个单元。
+      unitId: z.string().min(1).max(120).optional(),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -5780,6 +7197,7 @@ export const Actions = {
       if (course.type !== "custom") {
         throw new Error("内置课程按规则生成，请加入我的课程");
       }
+      assertNotRuleCourse(course);
       // 校验条目真实存在于底座，避免悬空引用。
       const { wordById, chunkById, patternById } = await dataset();
       const db = ctx.db<typeof schema>();
@@ -5804,7 +7222,10 @@ export const Actions = {
         .from(schema.courseUnits)
         .where(eq(schema.courseUnits.courseId, course.id))
         .orderBy(asc(schema.courseUnits.sortOrder));
-      let unitId = units[units.length - 1]?.id;
+      let unitId =
+        (args.unitId && units.some((u) => u.id === args.unitId)
+          ? args.unitId
+          : undefined) ?? units[units.length - 1]?.id;
       if (!unitId) {
         unitId = `${course.id}-unit-${Date.now().toString(36)}`;
         await db.insert(schema.courseUnits).values({
@@ -5820,26 +7241,482 @@ export const Actions = {
         kind: args.kind,
         itemId: args.itemId,
         sortOrder: items.length,
-      });
+      }).onConflictDoNothing();
       ctx.invalidateQueries();
       return { ok: true, alreadyIn: false, courseName: course.name };
     },
   }),
 
+  searchCourseCandidates: defineAction({
+    description:
+      "课内查词添加的候选搜索：在一门我的课程里跨词库 11,000 词 + 1,100 词块 + 400 句型按关键词（英文/中文）查找，可按类型（全部/词/词块/句型）、CEFR 层级与主题/类别筛选浏览；每条标示是否已在课内与是否已学，附三类命中计数。只读，不写引用与进度；内置课程按规则生成不开放。",
+    request: z.object({
+      courseId: z.string().min(1).max(80),
+      query: z.string().max(80).default(""),
+      kind: z.enum(["all", "word", "chunk", "pattern"]).default("all"),
+      cefr: z.string().max(4).default(""),
+      facet: z.string().max(30).default(""),
+      page: z.number().int().min(0).max(1000).default(0),
+      pageSize: z.number().int().min(5).max(60).default(30),
+    }),
+    response: z.object({
+      total: z.number(),
+      counts: z.object({
+        word: z.number(),
+        chunk: z.number(),
+        pattern: z.number(),
+      }),
+      facets: z.array(z.string()),
+      items: z.array(
+        z.object({
+          kind: z.enum(["word", "chunk", "pattern"]),
+          itemId: z.string(),
+          title: z.string(),
+          ipaUk: z.string(),
+          cefr: z.string(),
+          meaningsZh: z.string(),
+          facet: z.string(),
+          inCourse: z.boolean(),
+          learned: z.boolean(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const course = await getCourseRow(ctx, args.courseId);
+      if (course.type !== "custom") {
+        throw new Error("内置课程按词库规则生成，不开放查词添加；请从底座组一门自己的课");
+      }
+      assertNotRuleCourse(course);
+      const db = ctx.db<typeof schema>();
+      const [existing, maps, data] = await Promise.all([
+        db
+          .select()
+          .from(schema.courseItems)
+          .where(eq(schema.courseItems.courseId, course.id)),
+        loadProgressMaps(ctx),
+        dataset(),
+      ]);
+      const inCourseSet = new Set(existing.map((i) => `${i.kind}:${i.itemId}`));
+      interface Candidate {
+        kind: "word" | "chunk" | "pattern";
+        itemId: string;
+        title: string;
+        ipaUk: string;
+        cefr: string;
+        meaningsZh: string;
+        facet: string;
+        extra: string;
+        order: number;
+      }
+      const categoryRank = (order: string[], name: string) => {
+        const i = order.indexOf(name);
+        return i < 0 ? order.length : i;
+      };
+      const candidates: Candidate[] = [
+        ...data.words.map((w) => ({
+          kind: "word" as const,
+          itemId: String(w.id),
+          title: w.word,
+          ipaUk: w.ipaUk,
+          cefr: w.cefr,
+          meaningsZh: w.meaningsZh,
+          facet: w.topic,
+          extra: w.wordType,
+          order: w.queueNo,
+        })),
+        ...data.chunks.map((c) => ({
+          kind: "chunk" as const,
+          itemId: c.id,
+          title: c.chunk,
+          ipaUk: c.ipaUk,
+          cefr: c.cefr,
+          meaningsZh: displayChunkMeanings(c.meaningsZh),
+          facet: c.category,
+          extra: `${c.subcategory} ${c.chunkType}`,
+          order: categoryRank(CHUNK_CATEGORY_ORDER, c.category) * 100000,
+        })),
+        ...data.patterns.map((p) => ({
+          kind: "pattern" as const,
+          itemId: p.id,
+          title: p.pattern,
+          ipaUk: "",
+          cefr: p.cefr,
+          meaningsZh: displayChunkMeanings(p.meaningsZh),
+          facet: p.category,
+          extra: `${p.group} ${p.subcategory}`,
+          order:
+            (p.group === "搭配句型" ? 0 : 1000000) +
+            categoryRank(
+              p.group === "搭配句型" ? CHUNK_CATEGORY_ORDER : PATTERN_CATEGORY_ORDER,
+              p.category,
+            ) *
+              100000,
+        })),
+      ];
+      const rawQuery = args.query.trim();
+      const q = rawQuery.toLowerCase();
+      const matchesQuery = (c: Candidate): boolean => {
+        if (args.cefr && c.cefr !== args.cefr) return false;
+        if (!q) return true;
+        return (
+          c.title.toLowerCase().includes(q) ||
+          c.meaningsZh.includes(rawQuery) ||
+          c.facet.includes(rawQuery) ||
+          c.extra.includes(rawQuery)
+        );
+      };
+      const counts = { word: 0, chunk: 0, pattern: 0 };
+      for (const c of candidates) {
+        if (matchesQuery(c)) counts[c.kind] += 1;
+      }
+      // 主题/类别筛选项只随所选类型给出（全部时不筛类别）。
+      const facets =
+        args.kind === "all"
+          ? []
+          : [
+              ...new Set(
+                candidates.filter((c) => c.kind === args.kind).map((c) => c.facet),
+              ),
+            ].filter(Boolean);
+      if (args.kind === "chunk") {
+        facets.sort(
+          (a, b) =>
+            categoryRank(CHUNK_CATEGORY_ORDER, a) -
+            categoryRank(CHUNK_CATEGORY_ORDER, b),
+        );
+      }
+      const kindOrder = { word: 0, chunk: 1, pattern: 2 } as const;
+      const rank = (c: Candidate): number => {
+        if (!q) return 0;
+        const title = c.title.toLowerCase();
+        return title === q ? 0 : title.startsWith(q) ? 1 : 2;
+      };
+      const matched = candidates
+        .filter(
+          (c) =>
+            (args.kind === "all" || c.kind === args.kind) &&
+            (!args.facet || args.kind === "all" || c.facet === args.facet) &&
+            matchesQuery(c),
+        )
+        .sort(
+          (a, b) =>
+            rank(a) - rank(b) ||
+            cefrIndex(a.cefr) - cefrIndex(b.cefr) ||
+            kindOrder[a.kind] - kindOrder[b.kind] ||
+            a.order - b.order ||
+            a.title.localeCompare(b.title),
+        );
+      const page = matched.slice(
+        args.page * args.pageSize,
+        (args.page + 1) * args.pageSize,
+      );
+      return {
+        total: matched.length,
+        counts,
+        facets,
+        items: page.map((c) => ({
+          kind: c.kind,
+          itemId: c.itemId,
+          title: c.title,
+          ipaUk: c.ipaUk,
+          cefr: c.cefr,
+          meaningsZh: c.meaningsZh,
+          facet: c.facet,
+          inCourse: inCourseSet.has(`${c.kind}:${c.itemId}`),
+          learned: isLearnedRef({ kind: c.kind, itemId: c.itemId }, maps),
+        })),
+      };
+    },
+  }),
+
+  addItemsToCourse: defineAction({
+    description:
+      "把查词选中的多条（词/词块/句型）批量加入一门我的课程的指定单元：只加引用、逐条去重（已在课内跳过并计数），不复制词条、不动全局进度（同词多课只学一次）；返回实际加入清单供撤销。内置课程不可加入。",
+    request: z.object({
+      courseId: z.string().min(1).max(80),
+      unitId: z.string().min(1).max(120).optional(),
+      items: z
+        .array(
+          z.object({
+            kind: z.enum(["word", "chunk", "pattern"]),
+            itemId: z.string().min(1).max(80),
+          }),
+        )
+        .min(1)
+        .max(200),
+    }),
+    response: z.object({
+      added: z.array(
+        z.object({
+          kind: z.enum(["word", "chunk", "pattern"]),
+          itemId: z.string(),
+        }),
+      ),
+      skipped: z.number(),
+      unitId: z.string(),
+      courseName: z.string(),
+    }),
+    async handler(ctx, args) {
+      const course = await getCourseRow(ctx, args.courseId);
+      if (course.type !== "custom") {
+        throw new Error("内置课程按规则生成，请加入我的课程");
+      }
+      assertNotRuleCourse(course);
+      const { wordById, chunkById, patternById } = await dataset();
+      const db = ctx.db<typeof schema>();
+      const seen = new Set<string>();
+      const wanted = args.items.filter((i) => {
+        const key = `${i.kind}:${i.itemId}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      for (const item of wanted) {
+        const exists =
+          item.kind === "word"
+            ? wordById.has(Number(item.itemId))
+            : item.kind === "chunk"
+              ? chunkById.has(item.itemId)
+              : patternById.has(item.itemId);
+        if (!exists) throw new Error("词库中没有这一条");
+      }
+      const existing = await db
+        .select()
+        .from(schema.courseItems)
+        .where(eq(schema.courseItems.courseId, course.id));
+      const existingSet = new Set(existing.map((i) => `${i.kind}:${i.itemId}`));
+      const toAdd = wanted.filter(
+        (i) => !existingSet.has(`${i.kind}:${i.itemId}`),
+      );
+      const units = await db
+        .select()
+        .from(schema.courseUnits)
+        .where(eq(schema.courseUnits.courseId, course.id))
+        .orderBy(asc(schema.courseUnits.sortOrder));
+      let unitId =
+        (args.unitId && units.some((u) => u.id === args.unitId)
+          ? args.unitId
+          : undefined) ?? units[units.length - 1]?.id;
+      if (!unitId) {
+        unitId = `${course.id}-unit-${Date.now().toString(36)}`;
+        await db.insert(schema.courseUnits).values({
+          id: unitId,
+          courseId: course.id,
+          title: "未分组",
+          sortOrder: 0,
+        });
+      }
+      let sortOrder =
+        existing.reduce((max, i) => Math.max(max, i.sortOrder), -1) + 1;
+      for (const item of toAdd) {
+        await db.insert(schema.courseItems).values({
+          courseId: course.id,
+          unitId,
+          kind: item.kind,
+          itemId: item.itemId,
+          sortOrder: sortOrder++,
+        }).onConflictDoNothing();
+      }
+      ctx.invalidateQueries();
+      return {
+        added: toAdd,
+        skipped: wanted.length - toAdd.length,
+        unitId,
+        courseName: course.name,
+      };
+    },
+  }),
+
+  removeCourseItems: defineAction({
+    description:
+      "从一门我的课程批量移除多条引用（查词添加的撤销用）：只删课内引用，不删词条、不动全局进度。内置课程不可删条目。",
+    request: z.object({
+      courseId: z.string().min(1).max(80),
+      items: z
+        .array(
+          z.object({
+            kind: z.enum(["word", "chunk", "pattern", "custom"]),
+            itemId: z.string().min(1).max(80),
+          }),
+        )
+        .min(1)
+        .max(200),
+    }),
+    response: z.object({ ok: z.boolean(), removed: z.number() }),
+    async handler(ctx, args) {
+      const course = await getCourseRow(ctx, args.courseId);
+      if (course.type !== "custom") {
+        throw new Error("内置课程按词库规则生成，条目不可删；想自由编辑请从底座组一门自己的课");
+      }
+      assertNotRuleCourse(course);
+      const db = ctx.db<typeof schema>();
+      let removed = 0;
+      for (const item of args.items) {
+        const rows = await db
+          .select({ id: schema.courseItems.id })
+          .from(schema.courseItems)
+          .where(
+            and(
+              eq(schema.courseItems.courseId, course.id),
+              eq(schema.courseItems.kind, item.kind),
+              eq(schema.courseItems.itemId, item.itemId),
+            ),
+          );
+        if (rows.length === 0) continue;
+        await db
+          .delete(schema.courseItems)
+          .where(
+            and(
+              eq(schema.courseItems.courseId, course.id),
+              eq(schema.courseItems.kind, item.kind),
+              eq(schema.courseItems.itemId, item.itemId),
+            ),
+          );
+        removed += rows.length;
+      }
+      if (removed > 0) await clearCourseSessions(ctx, [course.id], args.items.map((i) => `${i.kind}:${i.itemId}`));
+      ctx.invalidateQueries();
+      return { ok: true, removed };
+    },
+  }),
+
+  removeCourseItem: defineAction({
+    description:
+      "从一门我的课程移除一条：只删课内引用，不删词条、不动全局进度与生熟本（同词在其他课与词库照常）；返回原单元 id 供撤销恢复。内置课程按规则生成不可删条目。",
+    request: z.object({
+      courseId: z.string().min(1).max(80),
+      kind: z.enum(["word", "chunk", "pattern", "custom"]),
+      itemId: z.string().min(1).max(80),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      removed: z.number(),
+      unitId: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const course = await getCourseRow(ctx, args.courseId);
+      if (course.type !== "custom") {
+        throw new Error("内置课程按词库规则生成，条目不可删；想自由编辑请从底座组一门自己的课");
+      }
+      assertNotRuleCourse(course);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.courseItems)
+        .where(
+          and(
+            eq(schema.courseItems.courseId, course.id),
+            eq(schema.courseItems.kind, args.kind),
+            eq(schema.courseItems.itemId, args.itemId),
+          ),
+        );
+      if (rows.length === 0) return { ok: true, removed: 0, unitId: null };
+      await db
+        .delete(schema.courseItems)
+        .where(
+          and(
+            eq(schema.courseItems.courseId, course.id),
+            eq(schema.courseItems.kind, args.kind),
+            eq(schema.courseItems.itemId, args.itemId),
+          ),
+        );
+      await clearCourseSessions(ctx, [course.id], [`${args.kind}:${args.itemId}`]);
+      ctx.invalidateQueries();
+      return { ok: true, removed: rows.length, unitId: rows[0]?.unitId ?? null };
+    },
+  }),
+
+  renameCourseUnit: defineAction({
+    description:
+      "给一门我的课程的单元改名：只改单元标题，不动条目与进度。内置课程单元按规则生成不可改名。",
+    request: z.object({
+      courseId: z.string().min(1).max(80),
+      unitId: z.string().min(1).max(120),
+      title: z.string().trim().min(1).max(120),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const course = await getCourseRow(ctx, args.courseId);
+      if (course.type !== "custom") {
+        throw new Error("内置课程按词库规则生成，单元不可改名；想自由编辑请从底座组一门自己的课");
+      }
+      assertNotRuleCourse(course);
+      const db = ctx.db<typeof schema>();
+      const units = await db
+        .select()
+        .from(schema.courseUnits)
+        .where(
+          and(
+            eq(schema.courseUnits.id, args.unitId),
+            eq(schema.courseUnits.courseId, course.id),
+          ),
+        );
+      if (units.length === 0) throw new Error("单元不存在");
+      await db
+        .update(schema.courseUnits)
+        .set({ title: args.title })
+        .where(eq(schema.courseUnits.id, args.unitId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  appendCourseImport: defineAction({
+    description:
+      "把导入预览的条目追加进一门已有的我的课程（如新建空课）：新建单元行承载追加内容、已有引用去重，只写引用与新建条目，不动课程名/每日量/在学/当前与任何进度；返回可撤销批次，撤销只删追加部分。内置课程不可追加。",
+    request: z.object({
+      courseId: z.string().min(1).max(80),
+      decisions: z.array(importDecisionSchema).min(1).max(8000),
+    }),
+    response: z.object({
+      courseId: z.string(),
+      batchId: z.string().nullable(),
+      report: importReportShape,
+    }),
+    async handler(ctx, args) {
+      const course = await getCourseRow(ctx, args.courseId);
+      if (course.type !== "custom") {
+        throw new Error("内置课程按词库规则生成不可追加；请导入到一门自己的课");
+      }
+      assertNotRuleCourse(course);
+      const result = await appendImportToCourse(ctx, course.id, args.decisions, {
+        forceNewUnits: true,
+      });
+      ctx.invalidateQueries();
+      return { courseId: course.id, ...result };
+    },
+  }),
+
   previewCourseImport: defineAction({
     description:
-      "导入向导第 2 步解析预览：支持纯词表、# Unit 标题分单元、词行带释义（空格/逗号/制表符）、结构化 JSON。返回总数/匹配基座/未匹配/课内重复/已学过/已在其他课程计数与逐条状态，未匹配带基座候选（词族/近形/词形变化）。",
-    request: z.object({ text: z.string().min(1).max(400000) }),
+      "导入材料/词表匹配解析预览：材料只收短文/情景对话/句子/技能任务/混合，词汇/词块为次要的词表匹配（粘贴外部词表自动匹配底座只建引用、未匹配建自定义扩展）；解析文本/Markdown/CSV/JSON（旧七型导出 v3/v2/v1 兼容，词汇/词块型自动走词表匹配），返回逐条匹配状态、校验错误与警告行号、去重与已学计数；自动识别只给 suggestedType 建议，须用户确认。",
+    request: z.object({
+      text: z.string().min(1).max(400000),
+      courseType: z
+        .enum(["vocabulary", "chunk", "sentence", "passage", "dialogue", "mixed", "skill"])
+        .default("vocabulary"),
+      targetCourseId: z.string().max(80).optional(),
+    }),
     response: z.object({
       name: z.string(),
+      courseType: z.string(),
+      suggestedType: z.string(),
+      skillChain: z.string().nullable(),
+      errors: z.array(z.object({ line: z.number(), message: z.string() })),
+      warnings: z.array(z.object({ line: z.number(), message: z.string() })),
       summary: z.object({
         total: z.number(),
         matched: z.number(),
+        matchedBase: z.number(),
+        matchedCustom: z.number(),
         unmatched: z.number(),
         duplicate: z.number(),
         learned: z.number(),
         inOtherCourses: z.number(),
+        inCourse: z.number(),
         units: z.number(),
+        errors: z.number(),
+        warnings: z.number(),
       }),
       entries: z.array(
         z.object({
@@ -5853,6 +7730,8 @@ export const Actions = {
           matchedKind: z.string().nullable(),
           matchedId: z.string().nullable(),
           matchedTitle: z.string(),
+          matchVia: z.string(),
+          inCourse: z.boolean(),
           learned: z.boolean(),
           inOtherCourses: z.number(),
           candidates: z.array(
@@ -5863,17 +7742,27 @@ export const Actions = {
               meaningsZh: z.string(),
             }),
           ),
+          itemType: z.string(),
+          taskType: z.string().nullable(),
+          skillChain: z.string().nullable(),
+          ipaUk: z.string(),
+          ipaUs: z.string(),
+          exampleEn: z.string(),
+          exampleZh: z.string(),
+          note: z.string(),
+          payloadJson: z.string().nullable(),
+          line: z.number(),
         }),
       ),
     }),
     async handler(ctx, args) {
-      return importPreview(ctx, args.text);
+      return importPreview(ctx, args.text, args.courseType as ImportCourseType, args.targetCourseId);
     },
   }),
 
   commitCourseImport: defineAction({
     description:
-      "导入向导确认生成：按逐条决策（自动匹配/跳过/建自定义词条/手动匹配候选）与单元切分（按标题/每 N 条/不分）生成自定义课程，只写引用与新建自定义词条，不动已有进度；返回导入报告与可撤销的批次 id。",
+      "导入材料/词表匹配确认生成：材料五型（短文/情景对话/句子/技能任务/混合）带结构化载荷与内容哈希去重，词汇/词块走词表匹配只建底座引用（未匹配建自定义扩展、复用不重复建）；只写引用与新建条目，不动已有进度，默认不设当前不加入在学不抢主线；手动导入清除同名删除墓碑；返回报告与可撤销批次。",
     request: z.object({
       name: z.string().trim().min(1).max(60),
       coverColor: z.string().max(20).default("blue"),
@@ -5882,41 +7771,271 @@ export const Actions = {
       mode: z.enum(["sync", "quota"]).default("quota"),
       unitMode: z.enum(["headings", "everyN", "none"]).default("headings"),
       unitSize: z.number().int().min(1).max(200).default(20),
-      setCurrent: z.boolean().default(true),
-      decisions: z
-        .array(
-          z.object({
-            term: z.string().min(1).max(200),
-            meaning: z.string().max(500).default(""),
-            unitTitle: z.string().max(120).default(""),
-            action: z.enum(["auto", "skip", "custom", "match"]),
-            matchKind: z.string().max(20).optional(),
-            matchId: z.string().max(80).optional(),
-            ipaUk: z.string().max(80).optional(),
-            exampleEn: z.string().max(500).optional(),
-            exampleZh: z.string().max(500).optional(),
-          }),
-        )
-        .min(1)
-        .max(8000),
+      setCurrent: z.boolean().default(false),
+      active: z.boolean().default(false),
+      courseType: z
+        .enum(["vocabulary", "chunk", "sentence", "passage", "dialogue", "mixed", "skill"])
+        .default("vocabulary"),
+      skillChain: z
+        .enum(["reading", "listening", "speaking", "writing", "syntax", "function", "connectors", "generic"])
+        .nullable()
+        .optional(),
+      decisions: z.array(importDecisionSchema).min(1).max(8000),
     }),
     response: z.object({
       courseId: z.string(),
       batchId: z.string(),
-      report: z.object({
+      report: importReportShape,
+    }),
+    async handler(ctx, args) {
+      const result = await importCommit(ctx, { ...args, explicit: true });
+      ctx.invalidateQueries();
+      return result;
+    },
+  }),
+
+  importPresetCourses: defineAction({
+    description:
+      "【内部治理·种子导入，界面无入口】导入六门预置课程（写作课/拼读解码课/构词法课/功能词课/口语话题课/阅读课）：匹配基座词块句型单词的条目走引用（说明进课内备注），规则/任务/框架条目建自定义词条；全部 sync 按单元推进、不设当前、不加入在学。幂等：已有同名课程逐门跳过；导入批次可撤销，不动现有进度与备考设置。",
+    request: z.object({}),
+    response: z.object({
+      courses: z.array(
+        z.object({
+          name: z.string(),
+          already: z.boolean(),
+          courseId: z.string().nullable(),
+          batchId: z.string().nullable(),
+          units: z.number(),
+          report: z
+            .object({
+              total: z.number(),
+              imported: z.number(),
+              matched: z.number(),
+              createdCustom: z.number(),
+              reusedCustom: z.number(),
+              skipped: z.number(),
+              units: z.number(),
+            })
+            .nullable(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      const result = await importPresetCoursesCore(ctx);
+      ctx.invalidateQueries();
+      return result;
+    },
+  }),
+
+  importBookCourses: defineAction({
+    description:
+      "【内部治理·种子导入，界面无入口】导入《90天》全书分类课程：现有六门（拼读解码/构词法/功能词/口语话题/阅读/写作）只追加扩充单元，新建词汇系统/词块句型/句法骨架/听力/纠错与错误日志/学习方法与复盘/场景应用七门；匹配基座走引用、任务规则条目建自定义；全部 sync、不设当前、不加入在学。幂等：已有单元跳过、引用去重；导入批次可撤销，不动现有进度与备考设置。",
+    request: z.object({}),
+    response: z.object({
+      courses: z.array(
+        z.object({
+          name: z.string(),
+          kind: z.string(),
+          courseId: z.string().nullable(),
+          batchId: z.string().nullable(),
+          units: z.number(),
+          report: z
+            .object({
+              total: z.number(),
+              imported: z.number(),
+              matched: z.number(),
+              createdCustom: z.number(),
+              reusedCustom: z.number(),
+              skipped: z.number(),
+              units: z.number(),
+            })
+            .nullable(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      const result = await importBookCoursesCore(ctx);
+      ctx.invalidateQueries();
+      return result;
+    },
+  }),
+
+  importRootsCourse: defineAction({
+    description:
+      "【内部治理·种子导入，界面无入口】导入词根词缀课（五张词根词缀图谱原创重组）：36 词根按启蒙10/进阶8/学术12/高频补全6分层，每根自定义卡+词族锚点引用基座，另含学术16前缀与后缀按词性分组、单词树10棵、猜词拆解8条；sync 每日8、不设当前、不加入在学不计负荷。幂等：已存在只追加缺失单元，导入批次可撤销，不动现有进度与备考设置。",
+    request: z.object({}),
+    response: z.object({
+      name: z.string(),
+      already: z.boolean(),
+      courseId: z.string().nullable(),
+      batchId: z.string().nullable(),
+      units: z.number(),
+      roots: z.number(),
+      report: z
+        .object({
+          total: z.number(),
+          imported: z.number(),
+          matched: z.number(),
+          createdCustom: z.number(),
+          reusedCustom: z.number(),
+          skipped: z.number(),
+          units: z.number(),
+        })
+        .nullable(),
+    }),
+    async handler(ctx) {
+      const result = await importRootsCourseCore(ctx);
+      ctx.invalidateQueries();
+      return result;
+    },
+  }),
+
+  restructureCourses: defineAction({
+    description:
+      "【内部治理·一次性重构，界面无入口】重构+内容有机整合（幂等）：三面孔合并与五表落地后，按概念注册表有机整合——词缀功能/词性分组、36词根语义场、拼读一条链、句子生成链、听说读写阶梯；只改单元名/移引用/去重，条目 id 与进度保留，首跑备考每日12唯一在学、复跑不冲用户后加入的在学支线（恢复唯一在学走 restoreExamSoleActive），删除候选只列清单保留归档；尊重删除墓碑不复活。",
+    request: z.object({}),
+    response: z.object({
+      already: z.boolean(),
+      createdCourses: z.array(z.string()),
+      archivedCourses: z.array(z.string()),
+      copiedRefs: z.number(),
+      dedupedRefs: z.number(),
+      referenceOnlyRefs: z.number(),
+      reclassified: z.number(),
+      targets: z.array(
+        z.object({
+          name: z.string(),
+          total: z.number(),
+          reference: z.number(),
+          units: z.number(),
+        }),
+      ),
+      activeCourses: z.array(z.string()),
+      currentCourseName: z.string(),
+      passageItems: z.number(),
+      passageRefs: z.number(),
+      trainingCourses: z.array(z.string()),
+      guideArchived: z.boolean(),
+      organic: z.object({
+        renamedUnits: z.number(),
+        movedRefs: z.number(),
+        dedupedRefs: z.number(),
+        deletionCandidates: z.array(z.string()),
+      }),
+    }),
+    async handler(ctx) {
+      const result = await restructureCoursesCore(ctx);
+      ctx.invalidateQueries();
+      return result;
+    },
+  }),
+
+  getReferenceTable: defineAction({
+    description:
+      "知识五表（查+练一体）：拼读法/构词法/造句法/功能词表/连接词表分组对照内容（单份真值）+ 训练区到期数与已学进度徽章；旧 confusable/method kind 兼容映射到构词法。",
+    request: z.object({
+      kind: z.enum([
+        "phonics", "wordform", "syntax", "function", "connectors",
+        "confusable", "method",
+      ]),
+      localDate: localDate.optional(),
+      tzOffsetMinutes,
+    }),
+    response: z.object({
+      title: z.string(),
+      subtitle: z.string(),
+      sections: z.array(
+        z.object({
+          id: z.string(),
+          title: z.string(),
+          note: z.string(),
+          rows: z.array(
+            z.object({
+              term: z.string(),
+              note: z.string(),
+              example: z.string(),
+            }),
+          ),
+        }),
+      ),
+      practice: z.object({
+        courseId: z.string().nullable(),
+        courseName: z.string(),
+        practiceLabel: z.string(),
+        due: z.number(),
+        learned: z.number(),
         total: z.number(),
-        imported: z.number(),
-        matched: z.number(),
-        createdCustom: z.number(),
-        reusedCustom: z.number(),
-        skipped: z.number(),
-        units: z.number(),
       }),
     }),
     async handler(ctx, args) {
-      const result = await importCommit(ctx, args);
-      ctx.invalidateQueries();
-      return result;
+      const kind = normalizeReferenceKind(args.kind);
+      const table = referenceTable(kind);
+      const practice = await referencePracticeState(
+        ctx,
+        kind,
+        args.localDate ?? "2026-12-21",
+        args.tzOffsetMinutes,
+      );
+      return { ...table, practice };
+    },
+  }),
+
+  getReferencePractice: defineAction({
+    description:
+      "知识五表判分取条（练面）：按表从训练区容器到期优先取一组判分条目，条目与进度同一份账，结算走 gradeItem；不传 kind 时为构词法易混附录辨析。",
+    request: z.object({
+      kind: z
+        .enum(["phonics", "wordform", "syntax", "function", "connectors", "confusable"])
+        .optional(),
+      localDate,
+      tzOffsetMinutes,
+      limit: z.number().int().min(1).max(20).default(8),
+    }),
+    response: z.object({
+      items: z.array(
+        z.object({
+          kind: z.string(),
+          itemId: z.string(),
+          title: z.string(),
+          ipaUk: z.string(),
+          ipaUs: z.string(),
+          cefr: z.string(),
+          meaningsZh: z.string(),
+          exampleEn: z.string(),
+          exampleZh: z.string(),
+          example2En: z.string(),
+          example2Zh: z.string(),
+          facet: z.string(),
+          note: z.string().nullable(),
+          unitTitle: z.string(),
+          itemType: z.string().nullable(),
+          taskType: z.string().nullable(),
+          skillChain: z.string().nullable(),
+          payloadJson: z.string().nullable(),
+          isNew: z.boolean(),
+          suggestedDepth: z.string(),
+          progress: progressShape.nullable(),
+          gradePreviews: gradePreviewShape,
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const items =
+        !args.kind || args.kind === "confusable"
+          ? await confusablePracticeItems(ctx, args.localDate, args.tzOffsetMinutes, args.limit)
+          : await referencePracticeItems(
+              ctx,
+              args.kind as ReferenceKind,
+              args.localDate,
+              args.tzOffsetMinutes,
+              args.limit,
+            );
+      return {
+        items: items.map((item) => ({
+          ...item,
+          payloadJson: sanitizePayload(item.payloadJson ?? null),
+        })),
+      };
     },
   }),
 
@@ -5938,14 +8057,35 @@ export const Actions = {
       const batch = batches[0];
       if (!batch) throw new Error("没有这个导入批次");
       if (batch.undone !== 0) throw new Error("这次导入已经撤销过了");
+      if (batch.summaryJson.includes('"repair":true')) {
+        throw new Error("这是对账修复批次，请用撤销修复恢复");
+      }
       const createdIds = JSON.parse(batch.createdCustomIdsJson) as string[];
-      await db.batch([
-        db.delete(schema.courseItems).where(eq(schema.courseItems.courseId, batch.courseId)),
-        db.delete(schema.courseUnits).where(eq(schema.courseUnits.courseId, batch.courseId)),
-        db.delete(schema.courses).where(eq(schema.courses.id, batch.courseId)),
-      ]);
+      // 追加扩充批次只删追加的单元与引用，不删原课程。
+      let appendUnitIds: string[] | null = null;
+      try {
+        const summary = JSON.parse(batch.summaryJson) as {
+          append?: boolean;
+          addedUnitIds?: string[];
+        };
+        if (summary.append && Array.isArray(summary.addedUnitIds)) {
+          appendUnitIds = summary.addedUnitIds;
+        }
+      } catch { /* 旧批次按整课撤销 */ }
+      if (appendUnitIds && appendUnitIds.length > 0) {
+        await db.batch([
+          db.delete(schema.courseItems).where(inArray(schema.courseItems.unitId, appendUnitIds)),
+          db.delete(schema.courseUnits).where(inArray(schema.courseUnits.id, appendUnitIds)),
+        ]);
+      } else if (!appendUnitIds) {
+        await db.batch([
+          db.delete(schema.courseItems).where(eq(schema.courseItems.courseId, batch.courseId)),
+          db.delete(schema.courseUnits).where(eq(schema.courseUnits.courseId, batch.courseId)),
+          db.delete(schema.courses).where(eq(schema.courses.id, batch.courseId)),
+        ]);
+      }
       const settings = await loadSettings(ctx);
-      if (settings.currentCourseId === batch.courseId) {
+      if (!appendUnitIds && settings.currentCourseId === batch.courseId) {
         await db
           .update(schema.settings)
           .set({ currentCourseId: null, updatedAt: new Date() })
@@ -5981,16 +8121,49 @@ export const Actions = {
     },
   }),
 
+  repairCourseBaseRefs: defineAction({
+    description:
+      "存量对账修复：把指定课程里能匹配底座的自定义词条引用改为底座引用（词形变体/美英拼写归一，进度合并保留更强一方），清除底座引用上的词表释义覆盖转课内备注；自定义条目不删，整批可撤销。",
+    request: z.object({ courseId: z.string().min(1).max(80) }),
+    response: z.object({
+      batchId: z.string().nullable(),
+      repointed: z.number(),
+      deduped: z.number(),
+      meaningFixed: z.number(),
+      progressMerged: z.number(),
+      remainingCustom: z.number(),
+    }),
+    async handler(ctx, args) {
+      const course = await getCourseRow(ctx, args.courseId);
+      if (course.type !== "custom") throw new Error("内置课程引用由底座规则生成，无需对账");
+      const result = await repairCourseBaseRefs(ctx, course.id);
+      ctx.invalidateQueries();
+      return result;
+    },
+  }),
+
+  undoCourseBaseRepair: defineAction({
+    description:
+      "撤销一次存量对账修复：按变更清单恢复原自定义引用、词表释义覆盖与底座进度快照。",
+    request: z.object({ batchId: z.string().min(1).max(80) }),
+    response: z.object({ restored: z.number() }),
+    async handler(ctx, args) {
+      const result = await undoCourseBaseRepair(ctx, args.batchId);
+      ctx.invalidateQueries();
+      return result;
+    },
+  }),
+
   exportCourse: defineAction({
     description:
-      "导出课程为 JSON：只含引用（kind+条目+单元顺序）与自定义词条内容，不含个人进度；导出文件可直接再导入得到同构课程。",
+      "导出课程为 JSON v3：含课程类型/技能链/来源/组课规则、引用与自定义条目类型/taskType/skillChain/结构化载荷，不含个人进度；再导入（词汇/词块走词表匹配、其余走导入材料）得到同构课程，兼容 v2/v1 导出与纯词表。",
     request: z.object({ courseId: z.string().min(1).max(80) }),
     response: z.object({ filename: z.string(), json: z.string() }),
     async handler(ctx, args) {
       const course = await getCourseRow(ctx, args.courseId);
       const refs = await courseRefs(ctx, course);
       const maps = await loadProgressMaps(ctx);
-      const units: { title: string; items: Record<string, string>[] }[] = [];
+      const units: { title: string; items: Record<string, unknown>[] }[] = [];
       const byUnit = new Map<string, (typeof units)[number]>();
       for (const ref of refs) {
         let unit = byUnit.get(ref.unitId);
@@ -6001,7 +8174,7 @@ export const Actions = {
         }
         const display = await resolveRefDisplay(ref, maps);
         if (!display) continue;
-        const item: Record<string, string> = {
+        const item: Record<string, unknown> = {
           kind: ref.kind,
           itemId: ref.itemId,
           term: display.title,
@@ -6010,25 +8183,1086 @@ export const Actions = {
           const custom = maps.customItems.get(ref.itemId);
           if (custom) {
             item.meaning = custom.meaningsZh;
+            item.itemType = custom.itemType;
+            if (custom.taskType) item.taskType = custom.taskType;
+            if (custom.skillChain) item.skillChain = custom.skillChain;
             if (custom.ipaUk) item.ipaUk = custom.ipaUk;
+            if (custom.ipaUs) item.ipaUs = custom.ipaUs;
             if (custom.exampleEn) item.exampleEn = custom.exampleEn;
             if (custom.exampleZh) item.exampleZh = custom.exampleZh;
+            if (custom.payloadJson) {
+              try {
+                item.payload = JSON.parse(custom.payloadJson) as unknown;
+              } catch {
+                /* 载荷损坏时只导引用 */
+              }
+            }
           }
         } else if (ref.meaningOverride) {
           item.meaning = ref.meaningOverride;
         }
+        if (ref.note) item.note = ref.note;
         unit.items.push(item);
       }
+      const rule = parseBaseRule(course.ruleJson);
       const payload = {
         app: "ying-yu-dan-ci-xue-xi-ying-yong",
         kind: "course",
-        version: 1,
+        version: 3,
+        courseType: course.courseType,
+        skillChain: course.skillChain ?? null,
+        // 来源与组课规则随导出走；旧版导入忽略未知字段，按条目清单
+        // 走词表匹配/材料路径生成同构快照课，内容不丢。
+        sourceKind: course.sourceKind ?? "snapshot",
+        ...(rule ? { rule } : {}),
         name: course.name,
         units,
       };
       return {
         filename: `course-${course.id}.json`,
         json: JSON.stringify(payload, null, 2),
+      };
+    },
+  }),
+
+  getArticles: defineAction({
+    description: "分级短文列表（入门/进阶/挑战各 8 篇、共 24 篇原创）：按已学实时算已认识覆盖率，理解率 70–90% 的推荐篇置顶，带阅读次数。",
+    request: z.object({ localDate }),
+    response: z.object({
+      articles: z.array(z.object({
+        id: z.string(), title: z.string(), titleZh: z.string(), level: z.string(),
+        topic: z.string(), wordCount: z.number(), knownPct: z.number(),
+        recommended: z.boolean(), readCount: z.number(), unknownTop: z.array(z.string()),
+      })),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const learned = await learnedWordNames(ctx);
+      const records = await db.select().from(schema.readingRecords);
+      const readCount = new Map<string, number>();
+      for (const r of records) readCount.set(r.articleId, (readCount.get(r.articleId) ?? 0) + 1);
+      const list = ARTICLES.map((a) => {
+        const cov = articleCoverage(a, learned);
+        return {
+          id: a.id, title: a.title, titleZh: a.titleZh, level: a.level, topic: a.topic,
+          wordCount: cov.wordCount, knownPct: cov.knownPct,
+          recommended: cov.knownPct >= 70 && cov.knownPct <= 90,
+          readCount: readCount.get(a.id) ?? 0, unknownTop: cov.unknownTop,
+        };
+      });
+      const levelRank = (l: string) => (l === "入门" ? 0 : l === "进阶" ? 1 : 2);
+      list.sort((x, y) => {
+        if (x.recommended !== y.recommended) return x.recommended ? -1 : 1;
+        if (x.recommended) return Math.abs(x.knownPct - 80) - Math.abs(y.knownPct - 80);
+        return levelRank(x.level) - levelRank(y.level) || y.knownPct - x.knownPct;
+      });
+      return { articles: list };
+    },
+  }),
+
+  getArticle: defineAction({
+    description: "取一篇分级短文逐句内容：英文词已标注基座词条（点词查义/进生词本）、逐句中文与泛读主旨题（答案不下发，提交时服务端判）。",
+    request: z.object({ articleId: z.string().min(1).max(60) }),
+    response: z.object({
+      id: z.string(), title: z.string(), titleZh: z.string(), level: z.string(), topic: z.string(),
+      knownPct: z.number(), wordCount: z.number(),
+      sentences: z.array(z.object({
+        en: z.string(), zh: z.string(),
+        tokens: z.array(z.object({
+          text: z.string(), wordId: z.number().nullable(), word: z.string(),
+          ipaUk: z.string(), meaningsZh: z.string(), familiarity: z.string().nullable(), active: z.boolean(),
+        })),
+      })),
+      gistQuestion: z.string(), gistOptions: z.array(z.string()),
+    }),
+    async handler(ctx, args) {
+      const article = ARTICLES.find((a) => a.id === args.articleId);
+      if (!article) throw new Error("短文不存在");
+      const db = ctx.db<typeof schema>();
+      const { words } = await dataset();
+      const byName = new Map(words.map((w) => [w.word.toLowerCase(), w]));
+      const wp = new Map((await db.select().from(schema.wordProgress)).map((p) => [p.wordId, p]));
+      const activeSet = new Set((await db.select().from(schema.activeMarks)).filter((m) => m.kind === "word").map((m) => m.itemId));
+      const learned = await learnedWordNames(ctx);
+      const cov = articleCoverage(article, learned);
+      return {
+        id: article.id, title: article.title, titleZh: article.titleZh,
+        level: article.level, topic: article.topic,
+        knownPct: cov.knownPct, wordCount: cov.wordCount,
+        sentences: article.sentences.map(([en, zh]) => ({
+          en, zh,
+          tokens: (en.match(/[A-Za-z]+(?:'[A-Za-z]+)?|[^A-Za-z]+/g) ?? []).map((text) => {
+            if (!/^[A-Za-z]/.test(text)) {
+              return { text, wordId: null, word: "", ipaUk: "", meaningsZh: "", familiarity: null, active: false };
+            }
+            const hit = lemmaCandidates(text).map((c) => byName.get(c)).find(Boolean);
+            return {
+              text,
+              wordId: hit?.id ?? null,
+              word: hit?.word ?? "",
+              ipaUk: hit?.ipaUk ?? "",
+              meaningsZh: hit?.meaningsZh ?? "",
+              familiarity: hit ? (wp.get(hit.id)?.familiarity ?? null) : null,
+              active: hit ? activeSet.has(String(hit.id)) : false,
+            };
+          }),
+        })),
+        gistQuestion: article.gist.question,
+        gistOptions: article.gist.options,
+      };
+    },
+  }),
+
+  completeReading: defineAction({
+    description: "完成一篇短文阅读：保存复述四格/泛读主旨答题与阅读分钟，记一条阅读活动供周复盘；主旨答错入错误日志且短文不置 mastered；相同提交防重复；复述文本里用到的已学词自动点亮主动。",
+    request: z.object({
+      articleId: z.string().min(1).max(60),
+      mode: z.enum(["intensive", "extensive"]),
+      minutes: z.number().min(0).max(240),
+      retell: z.object({
+        topic: z.string().max(500).default(""), key: z.string().max(500).default(""),
+        example: z.string().max(500).default(""), conclusion: z.string().max(500).default(""),
+      }).optional(),
+      gistChoice: z.number().int().min(0).max(5).optional(),
+      voiceRetell: z.boolean().optional(),
+      // SkillFlow 结算走 gradeItem 记错误/进度时传 false，避免双记（批1/批3）。
+      recordGistError: z.boolean().default(true),
+      recordProgress: z.boolean().default(true),
+      localDate,
+    }),
+    response: z.object({
+      ok: z.boolean(), gistCorrect: z.boolean().nullable(), activeLit: z.number(),
+      duplicate: z.boolean(),
+      weekReadingCount: z.number(), weekReadingMinutes: z.number(),
+    }),
+    async handler(ctx, args) {
+      const article = ARTICLES.find((a) => a.id === args.articleId);
+      if (!article) throw new Error("短文不存在");
+      const db = ctx.db<typeof schema>();
+      const gistCorrect = args.gistChoice === undefined ? null : args.gistChoice === article.gist.answer;
+      const retellJson = JSON.stringify(args.retell ?? {});
+      // 防重复提交（批2）：同日同篇同模式同复述同主旨结果视为重复，不再记账。
+      const existing = (await db.select().from(schema.readingRecords)
+        .where(and(eq(schema.readingRecords.articleId, args.articleId), eq(schema.readingRecords.localDate, args.localDate))))
+        .find((r) => r.mode === args.mode && r.retellJson === retellJson &&
+          r.gistCorrect === (gistCorrect === null ? null : gistCorrect ? 1 : 0) &&
+          r.voiceRetell === (args.voiceRetell ? 1 : 0));
+      const ws = weekStartOf(args.localDate);
+      const we = shiftDate(ws, 6);
+      const weekOf = async () => {
+        const rows = (await db.select().from(schema.readingRecords))
+          .filter((r) => r.localDate >= ws && r.localDate <= we);
+        return {
+          weekReadingCount: rows.length,
+          weekReadingMinutes: Math.round(rows.reduce((a, r) => a + r.minutes, 0) * 10) / 10,
+        };
+      };
+      if (existing) {
+        return { ok: true, gistCorrect, activeLit: 0, duplicate: true, ...(await weekOf()) };
+      }
+      await db.insert(schema.readingRecords).values({
+        articleId: args.articleId, mode: args.mode, minutes: args.minutes,
+        retellJson,
+        gistCorrect: gistCorrect === null ? null : gistCorrect ? 1 : 0,
+        voiceRetell: args.voiceRetell ? 1 : 0,
+        localDate: args.localDate, createdAt: new Date(),
+      });
+      await db.insert(schema.reviewLog).values({
+        kind: "knowledge", itemId: args.articleId, mode: "reading",
+        grade: gistCorrect === false ? "hard" : "good",
+        correct: gistCorrect === false ? 0 : 1,
+        eventType: "practice", localDate: args.localDate,
+      });
+      const passageId = `passage-article-${args.articleId}`;
+      if (gistCorrect === false && args.recordGistError) {
+        await recordError(ctx, {
+          kind: "custom", itemId: passageId, title: article.titleZh,
+          correctText: `${article.titleZh} · ${article.gist.question}`,
+          errorType: "reading", sourceMode: "reading", localDate: args.localDate,
+          wrongText: article.gist.options[args.gistChoice ?? -1] ?? "主旨选错",
+        });
+      }
+      // 短文完成真值 = custom 进度（批3 身份统一）；主旨答错不置 mastered。
+      if (args.recordProgress) {
+        const passageItem = (await db.select().from(schema.customItems)
+          .where(eq(schema.customItems.id, passageId)))[0];
+        if (passageItem) {
+          const prev = (await db.select().from(schema.customProgress)
+            .where(eq(schema.customProgress.customId, passageId)))[0];
+          const now = new Date();
+          const passed = gistCorrect !== false;
+          const alreadyMastered = prev?.status === "mastered" && prev?.familiarity === "known";
+          const values = {
+            customId: passageId,
+            status: passed || alreadyMastered ? ("mastered" as const) : ("learning" as const),
+            ease: prev?.ease ?? 2.5,
+            intervalDays: prev?.intervalDays ?? 0,
+            reps: (prev?.reps ?? 0) + 1,
+            lapses: prev?.lapses ?? 0,
+            correctCount: (prev?.correctCount ?? 0) + (passed ? 1 : 0),
+            wrongCount: (prev?.wrongCount ?? 0) + (passed ? 0 : 1),
+            starred: prev?.starred ?? 0,
+            familiarity: passed || alreadyMastered ? ("known" as const) : ("new" as const),
+            confidence: passed || alreadyMastered ? (prev?.confidence ?? ("midHigh" as const)) : ("midLow" as const),
+            dueAt: null,
+            scheduleVersion: 1,
+            firstLearnedAt: prev?.firstLearnedAt ?? now,
+            lastReviewedAt: now,
+            updatedAt: now,
+          };
+          if (prev) {
+            await db.update(schema.customProgress).set(values)
+              .where(eq(schema.customProgress.customId, passageId));
+          } else {
+            await db.insert(schema.customProgress).values(values);
+          }
+        }
+      }
+      const retellText = args.retell ? Object.values(args.retell).join(" ") : "";
+      const activeLit = await scanActiveFromText(ctx, retellText, "retell");
+      ctx.invalidateQueries();
+      return { ok: true, gistCorrect, activeLit, duplicate: false, ...(await weekOf()) };
+    },
+  }),
+
+  checkArticleGist: defineAction({
+    description:
+      "分级短文主旨题即时判分（阅读/听力流程用）：答案不下发，选完才回对错；只判分不记账，完成记录走 completeReading/gradeItem。",
+    request: z.object({
+      articleId: z.string().min(1).max(60),
+      choice: z.number().int().min(0).max(10),
+    }),
+    response: z.object({ correct: z.boolean() }),
+    async handler(_ctx, args) {
+      const article = ARTICLES.find((a) => a.id === args.articleId);
+      if (!article) throw new Error("短文不存在");
+      return { correct: article.gist.answer === args.choice };
+    },
+  }),
+
+  checkItemGist: defineAction({
+    description:
+      "短文条目主旨题服务端判分：载荷下发时已剥离答案，选完才回对错，作答前界面无答案。",
+    request: z.object({
+      itemId: z.string().min(1).max(120),
+      choice: z.number().int().min(0).max(10),
+    }),
+    response: z.object({ correct: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const row = (await db
+        .select()
+        .from(schema.customItems)
+        .where(eq(schema.customItems.id, args.itemId)))[0];
+      if (!row?.payloadJson) throw new Error("短文条目不存在");
+      const payload = JSON.parse(row.payloadJson) as {
+        gist?: { answerIndex?: number };
+      };
+      return { correct: payload.gist?.answerIndex === args.choice };
+    },
+  }),
+
+  completeShadowing: defineAction({
+    description: "完成一次短文影子跟读：记 task_outputs（shadowing）与一条活动日志，时长计入周复盘听力分钟，返回本周听力分钟累计；录音不落库、不评分。",
+    request: z.object({
+      articleId: z.string().min(1).max(60),
+      seconds: z.number().int().min(1).max(86400),
+      sentencesDone: z.number().int().min(0).max(1000),
+      grade: gradeEnum,
+      localDate,
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      weekListeningMinutes: z.number(),
+    }),
+    async handler(ctx, args) {
+      const article = ARTICLES.find((a) => a.id === args.articleId);
+      if (!article) throw new Error("短文不存在");
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      await db.insert(schema.taskOutputs).values({
+        itemId: args.articleId,
+        taskType: "shadowing",
+        status: "done",
+        text: "",
+        words: 0,
+        sentences: args.sentencesDone,
+        seconds: args.seconds,
+        checklistJson: "[]",
+        localDate: args.localDate,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await db.insert(schema.reviewLog).values({
+        kind: "knowledge", itemId: args.articleId, mode: "shadowing",
+        grade: args.grade, correct: args.grade === "again" ? 0 : 1,
+        eventType: "practice", localDate: args.localDate,
+      });
+      const week = await computeWeek(ctx, weekStartOf(args.localDate), args.localDate, null);
+      ctx.invalidateQueries();
+      return { ok: true, weekListeningMinutes: week.listeningMinutes };
+    },
+  }),
+
+  getTodayLoop: defineAction({
+    description: "今日闭环一行入口数据：今日错误重做条数（与错误日志每日 3 条同口径）、推荐短文 1 篇（覆盖率 70–90% 优先、未读优先）、本周复盘红黄绿状态。",
+    request: z.object({ localDate }),
+    response: z.object({
+      errorRedoCount: z.number(),
+      errorUnresolved: z.number(),
+      article: z.object({
+        id: z.string(), titleZh: z.string(), level: z.string(),
+        knownPct: z.number(), recommended: z.boolean(),
+      }).nullable(),
+      weekLight: z.string(),
+      weekSuggestion: z.string(),
+      activeDays: z.number(),
+      dueMilestone: z.number().nullable(),
+      nextMilestone: z.number().nullable(),
+      lastAssessment: z.object({
+        milestone: z.number(), localDate: z.string(), scorePct: z.number(),
+      }).nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const settings = await loadSettings(ctx);
+      const allErrors = await db.select().from(schema.errorLog);
+      const unresolved = allErrors.filter((e) => e.resolved === 0);
+      // 每日 3 条只取到期（批1 门禁），未到期不提前重做。
+      const errorRedoCount = Math.min(3, unresolved.filter((e) => e.dueDate <= args.localDate).length);
+      const learned = await learnedWordNames(ctx);
+      const records = await db.select().from(schema.readingRecords);
+      const readCount = new Map<string, number>();
+      for (const r of records) readCount.set(r.articleId, (readCount.get(r.articleId) ?? 0) + 1);
+      const levelRank = (l: string) => (l === "入门" ? 0 : l === "进阶" ? 1 : 2);
+      const list = ARTICLES.map((a) => {
+        const cov = articleCoverage(a, learned);
+        return {
+          id: a.id, titleZh: a.titleZh, level: a.level, knownPct: cov.knownPct,
+          recommended: cov.knownPct >= 70 && cov.knownPct <= 90,
+          readCount: readCount.get(a.id) ?? 0,
+        };
+      }).sort((x, y) => {
+        if (x.recommended !== y.recommended) return x.recommended ? -1 : 1;
+        const xUnread = x.readCount === 0 ? 0 : 1;
+        const yUnread = y.readCount === 0 ? 0 : 1;
+        if (xUnread !== yUnread) return xUnread - yUnread;
+        if (x.recommended) return Math.abs(x.knownPct - 80) - Math.abs(y.knownPct - 80);
+        return levelRank(x.level) - levelRank(y.level) || y.knownPct - x.knownPct;
+      });
+      const top = list[0];
+      let currentDaily: number | null = null;
+      if (settings.currentCourseId) {
+        try {
+          currentDaily = (await getCourseRow(ctx, settings.currentCourseId)).dailyAmount;
+        } catch { /* 当前课程已删则不判调量 */ }
+      }
+      const week = await computeWeek(ctx, weekStartOf(args.localDate), args.localDate, currentDaily);
+      const activeDays = await activeLearningDays(ctx);
+      const assessmentRows = await db
+        .select()
+        .from(schema.stageAssessments)
+        .orderBy(desc(schema.stageAssessments.id));
+      const doneMilestones = new Set(assessmentRows.map((r) => r.milestone));
+      const dueMilestone =
+        ASSESSMENT_MILESTONES.find((m) => activeDays >= m && !doneMilestones.has(m)) ?? null;
+      const nextMilestone =
+        ASSESSMENT_MILESTONES.find((m) => activeDays < m) ?? null;
+      const last = assessmentRows[0];
+      return {
+        errorRedoCount,
+        errorUnresolved: unresolved.length,
+        article: top
+          ? { id: top.id, titleZh: top.titleZh, level: top.level, knownPct: top.knownPct, recommended: top.recommended }
+          : null,
+        weekLight: week.light,
+        weekSuggestion: week.suggestion,
+        activeDays,
+        dueMilestone,
+        nextMilestone,
+        lastAssessment: last
+          ? { milestone: last.milestone, localDate: last.localDate, scorePct: last.scorePct }
+          : null,
+      };
+    },
+  }),
+
+  getReviewCenter: defineAction({
+    description: "错误日志与周复盘：每日 3 条待重做（先 A 后 B）、全部未解决错误分层计数、本周与历史周数字（有效天数/正确率/阅读听力口语写作/保持率）红黄绿判定与建议、识别/主动双数字（全局与当前课程口径）。",
+    request: z.object({ localDate }),
+    response: z.object({
+      today3: z.array(z.object({
+        id: z.number(), kind: z.string(), itemId: z.string(), title: z.string(),
+        wrongText: z.string(), correctText: z.string(), errorType: z.string(),
+        errorLabel: z.string(), layer: z.string(), localDate: z.string(),
+        dueDate: z.string(), stage: z.number(), hitCount: z.number(), resolved: z.boolean(),
+      })),
+      errors: z.array(z.object({
+        id: z.number(), kind: z.string(), itemId: z.string(), title: z.string(),
+        wrongText: z.string(), correctText: z.string(), errorType: z.string(),
+        errorLabel: z.string(), layer: z.string(), localDate: z.string(),
+        dueDate: z.string(), stage: z.number(), hitCount: z.number(), resolved: z.boolean(),
+      })),
+      layerCounts: z.object({ A: z.number(), B: z.number(), C: z.number(), resolved: z.number() }),
+      week: weekShape,
+      history: z.array(weekShape),
+      active: z.object({
+        globalLearned: z.number(), globalActive: z.number(),
+        courseName: z.string(), courseLearned: z.number(), courseActive: z.number(), courseTotal: z.number(),
+      }),
+      adjustment: z.object({
+        id: z.number(), prevDaily: z.number(), newDaily: z.number(), suggestion: z.string(),
+      }).nullable(),
+      currentDaily: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const settings = await loadSettings(ctx);
+      await ensureBuiltinCourses(ctx);
+      let currentDaily: number | null = null;
+      let courseName = "";
+      let courseLearned = 0;
+      let courseActive = 0;
+      let courseTotal = 0;
+      const activeRows = await db.select().from(schema.activeMarks);
+      const activeSet = new Set(activeRows.map((m) => `${m.kind}:${m.itemId}`));
+      if (settings.currentCourseId) {
+        try {
+          const course = await getCourseRow(ctx, settings.currentCourseId);
+          currentDaily = course.dailyAmount;
+          courseName = course.name;
+          const refs = await courseRefs(ctx, course);
+          const maps = await loadProgressMaps(ctx);
+          courseTotal = refs.length;
+          for (const ref of refs) {
+            const p = progressOf(ref, maps);
+            if (p && (p.reps > 0 || p.familiarity === "known")) courseLearned += 1;
+            if (activeSet.has(`${ref.kind}:${ref.itemId}`)) courseActive += 1;
+          }
+        } catch { /* 当前课程已删则只显示全局 */ }
+      }
+      const allErrors = await db.select().from(schema.errorLog).orderBy(desc(schema.errorLog.id));
+      const layerRank = (l: string) => (l === "A" ? 0 : l === "B" ? 1 : 2);
+      const unresolved = allErrors.filter((e) => e.resolved === 0)
+        .sort((a, b) => layerRank(a.layer) - layerRank(b.layer) || a.dueDate.localeCompare(b.dueDate) || b.id - a.id);
+      const due = unresolved.filter((e) => e.dueDate <= args.localDate);
+      const today3rows = due.slice(0, 3);
+      const errOut = (e: (typeof allErrors)[number]) => ({
+        id: e.id, kind: e.kind, itemId: e.itemId, title: e.title,
+        wrongText: e.wrongText, correctText: e.correctText, errorType: e.errorType,
+        errorLabel: ERROR_TYPE_LABELS[e.errorType] ?? e.errorType, layer: e.layer,
+        localDate: e.localDate, dueDate: e.dueDate, stage: e.stage,
+        hitCount: e.hitCount, resolved: e.resolved !== 0,
+      });
+      const wp = await db.select().from(schema.wordProgress);
+      const cp = await db.select().from(schema.chunkProgress);
+      const pp = await db.select().from(schema.patternProgress);
+      const learnedCount = [...wp, ...cp, ...pp].filter((p) => p.reps > 0 || p.familiarity === "known").length;
+      const thisWeek = weekStartOf(args.localDate);
+      const week = await computeWeek(ctx, thisWeek, args.localDate, currentDaily);
+      const history: WeekStats[] = [];
+      for (let i = 1; i <= 4; i++) {
+        history.push(await computeWeek(ctx, shiftDate(thisWeek, -7 * i), args.localDate, currentDaily));
+      }
+      const adj = (await db.select().from(schema.weeklyAdjustments)
+        .where(and(eq(schema.weeklyAdjustments.weekStart, thisWeek), eq(schema.weeklyAdjustments.undone, 0)))
+        .orderBy(desc(schema.weeklyAdjustments.id)))[0];
+      return {
+        today3: today3rows.map(errOut),
+        errors: [...unresolved, ...allErrors.filter((e) => e.resolved !== 0).slice(0, 20)].map(errOut),
+        layerCounts: {
+          A: unresolved.filter((e) => e.layer === "A").length,
+          B: unresolved.filter((e) => e.layer === "B").length,
+          C: unresolved.filter((e) => e.layer === "C").length,
+          resolved: allErrors.filter((e) => e.resolved !== 0).length,
+        },
+        week, history,
+        active: {
+          globalLearned: learnedCount, globalActive: activeRows.length,
+          courseName, courseLearned, courseActive, courseTotal,
+        },
+        adjustment: adj ? { id: adj.id, prevDaily: adj.prevDaily, newDaily: adj.newDaily, suggestion: adj.suggestion } : null,
+        currentDaily,
+      };
+    },
+  }),
+
+  updateErrorLayer: defineAction({
+    description: "手动改错误日志分层（A 影响理解 / B 影响自然 / C 小错）。",
+    request: z.object({ id: z.number().int().positive(), layer: z.enum(["A", "B", "C"]) }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db.update(schema.errorLog).set({ layer: args.layer, updatedAt: new Date() })
+        .where(eq(schema.errorLog.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  reviewError: defineAction({
+    description: "重做一条错误日志：改对按 1/3/7/14/30 天节奏推进、走完划掉；改错回到第 1 天重排。",
+    request: z.object({ id: z.number().int().positive(), correct: z.boolean(), localDate }),
+    response: z.object({ ok: z.boolean(), resolved: z.boolean(), nextDue: z.string().nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const row = (await db.select().from(schema.errorLog).where(eq(schema.errorLog.id, args.id)))[0];
+      if (!row) throw new Error("错误记录不存在");
+      if (row.resolved !== 0) throw new Error("这条错误已解决");
+      if (row.dueDate > args.localDate) throw new Error(`未到期，${row.dueDate} 再重做`);
+      const intervals = [1, 3, 7, 14, 30];
+      if (!args.correct) {
+        const due = shiftDate(args.localDate, 1);
+        await db.update(schema.errorLog)
+          .set({ stage: 0, dueDate: due, hitCount: row.hitCount + 1, updatedAt: new Date() })
+          .where(eq(schema.errorLog.id, args.id));
+        ctx.invalidateQueries();
+        return { ok: true, resolved: false, nextDue: due };
+      }
+      const nextStage = row.stage + 1;
+      if (nextStage >= intervals.length) {
+        await db.update(schema.errorLog)
+          .set({ stage: nextStage, resolved: 1, updatedAt: new Date() })
+          .where(eq(schema.errorLog.id, args.id));
+        ctx.invalidateQueries();
+        return { ok: true, resolved: true, nextDue: null };
+      }
+      const due = shiftDate(args.localDate, intervals[nextStage] as number);
+      await db.update(schema.errorLog)
+        .set({ stage: nextStage, dueDate: due, updatedAt: new Date() })
+        .where(eq(schema.errorLog.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true, resolved: false, nextDue: due };
+    },
+  }),
+
+  applyWeeklySuggestion: defineAction({
+    description: "一键应用本周复盘建议到当前课程每日量（服务端按红黄绿计算），记录原值可撤销。",
+    request: z.object({ localDate }),
+    response: z.object({ ok: z.boolean(), prevDaily: z.number(), newDaily: z.number(), suggestion: z.string(), adjustmentId: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const settings = await loadSettings(ctx);
+      if (!settings.currentCourseId) throw new Error("暂无当前课程");
+      const course = await getCourseRow(ctx, settings.currentCourseId);
+      const week = await computeWeek(ctx, weekStartOf(args.localDate), args.localDate, course.dailyAmount);
+      // 服务端拦截：绿灯保持计划、暂无判定都不减量，不只靠界面藏按钮。
+      if (week.light === "green") throw new Error("本周绿灯，保持当前每日量，无需减量");
+      if (week.light !== "yellow" && week.light !== "red") throw new Error("本周数据还少，暂不调整每日量");
+      if (week.suggestedDaily === null || week.suggestedDaily >= course.dailyAmount) {
+        throw new Error("本周无需调整每日量");
+      }
+      const existing = (await db.select().from(schema.weeklyAdjustments)
+        .where(and(eq(schema.weeklyAdjustments.weekStart, week.weekStart), eq(schema.weeklyAdjustments.undone, 0)))
+        .orderBy(desc(schema.weeklyAdjustments.id)))[0];
+      if (existing) throw new Error("本周建议已应用，可先撤销再重新应用");
+      const [adj] = await db.insert(schema.weeklyAdjustments).values({
+        weekStart: week.weekStart, courseId: course.id,
+        prevDaily: course.dailyAmount, newDaily: week.suggestedDaily,
+        suggestion: week.suggestion, undone: 0, createdAt: new Date(),
+      }).returning({ id: schema.weeklyAdjustments.id });
+      await db.update(schema.courses)
+        .set({ dailyAmount: week.suggestedDaily, updatedAt: new Date() })
+        .where(eq(schema.courses.id, course.id));
+      ctx.invalidateQueries();
+      return { ok: true, prevDaily: course.dailyAmount, newDaily: week.suggestedDaily, suggestion: week.suggestion, adjustmentId: adj?.id ?? 0 };
+    },
+  }),
+
+  undoWeeklySuggestion: defineAction({
+    description: "撤销周复盘建议应用，恢复当前课程原每日量。",
+    request: z.object({ adjustmentId: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean(), restoredDaily: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const adj = (await db.select().from(schema.weeklyAdjustments)
+        .where(eq(schema.weeklyAdjustments.id, args.adjustmentId)))[0];
+      if (!adj || adj.undone !== 0) throw new Error("这条调整已撤销或不存在");
+      await db.update(schema.courses)
+        .set({ dailyAmount: adj.prevDaily, updatedAt: new Date() })
+        .where(eq(schema.courses.id, adj.courseId));
+      await db.update(schema.weeklyAdjustments).set({ undone: 1 })
+        .where(eq(schema.weeklyAdjustments.id, adj.id));
+      ctx.invalidateQueries();
+      return { ok: true, restoredDaily: adj.prevDaily };
+    },
+  }),
+
+  // ---------- 第 4 批：阶段评估 / 徽章 / 拼读生词 ----------
+  getStageAssessment: defineAction({
+    description:
+      "取阶段评估题（30/60/90 有效学习天触发，也可手动）：复用诊断抽样池，单词12（每CEFR层2）+词块6+句型6+听力6共30题，答案不下发；带累计有效天数、待做里程碑与历史报告。只读不改进度排期。",
+    request: z.object({
+      milestone: z.number().int().min(0).max(3650).optional(),
+      seed: z.string().min(1).max(80).optional(),
+      localDate,
+    }),
+    response: z.object({
+      activeDays: z.number(),
+      milestone: z.number(),
+      seed: z.string(),
+      dueMilestone: z.number().nullable(),
+      nextMilestone: z.number().nullable(),
+      questions: z.array(z.object({
+        id: z.string(), section: z.string(), sectionLabel: z.string(),
+        prompt: z.string(), promptSub: z.string(), speakText: z.string(),
+        options: z.array(z.string()),
+      })),
+      history: z.array(assessmentReportShape),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const activeDays = await activeLearningDays(ctx);
+      const rows = await db
+        .select()
+        .from(schema.stageAssessments)
+        .orderBy(desc(schema.stageAssessments.id));
+      const done = new Set(rows.map((r) => r.milestone));
+      const dueMilestone =
+        ASSESSMENT_MILESTONES.find((m) => activeDays >= m && !done.has(m)) ?? null;
+      const nextMilestone = ASSESSMENT_MILESTONES.find((m) => activeDays < m) ?? null;
+      const milestone = args.milestone ?? dueMilestone ?? nextMilestone ?? 90;
+      const seed = args.seed ?? `${milestone}:${args.localDate}`;
+      const questions = await buildAssessmentQuestions(seed);
+      return {
+        activeDays,
+        milestone,
+        seed,
+        dueMilestone,
+        nextMilestone,
+        questions: questions.map((q) => ({
+          id: q.id, section: q.section, sectionLabel: q.sectionLabel,
+          prompt: q.prompt, promptSub: q.promptSub, speakText: q.speakText,
+          options: q.options,
+        })),
+        history: rows.map(assessmentReportOut),
+      };
+    },
+  }),
+
+  submitStageAssessment: defineAction({
+    description:
+      "提交阶段评估：服务端按同一种子重建题目判分，出阶段报告（总分/四板块/估识词量/建议层/强弱项/建议继续减量或补技能课）并落表可回看、与上次对比；不改任何进度与排期，只记一条活动日志。",
+    request: z.object({
+      milestone: z.number().int().min(0).max(3650),
+      seed: z.string().min(1).max(80),
+      localDate,
+      answers: z.array(z.object({
+        id: z.string().min(1).max(80),
+        choice: z.string().max(300),
+      })).min(1).max(40),
+    }),
+    response: z.object({
+      report: assessmentReportShape,
+      previous: assessmentReportShape.nullable(),
+      scoreDelta: z.number().nullable(),
+      estimatedDelta: z.number().nullable(),
+      review: z.array(z.object({
+        id: z.string(), sectionLabel: z.string(), prompt: z.string(),
+        speakText: z.string(), choice: z.string(), answer: z.string(),
+        correct: z.boolean(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const questions = await buildAssessmentQuestions(args.seed);
+      const choiceById = new Map(args.answers.map((a) => [a.id, a.choice]));
+      const review = questions.map((q) => {
+        const choice = choiceById.get(q.id) ?? "";
+        return {
+          id: q.id, sectionLabel: q.sectionLabel,
+          prompt: q.prompt || q.speakText, speakText: q.speakText,
+          choice, answer: q.answer, correct: choice === q.answer,
+        };
+      });
+      const correct = review.filter((r) => r.correct).length;
+      const total = questions.length;
+      const scorePct = total ? Math.round((correct / total) * 100) : 0;
+      const sectionLabels: Record<string, string> = {
+        word: "单词", chunk: "词块", pattern: "句型", listening: "听力",
+      };
+      const sections = (["word", "chunk", "pattern", "listening"] as const).map((section) => {
+        const qs = questions.filter((q) => q.section === section);
+        const ok = qs.filter((q) => choiceById.get(q.id) === q.answer).length;
+        return {
+          section, label: sectionLabels[section] ?? section,
+          total: qs.length, correct: ok,
+          pct: qs.length ? Math.round((ok / qs.length) * 100) : 0,
+        };
+      });
+      // 估识词量：单词板块按 CEFR 层正确率 × 该层词库量（与入口诊断同口径）。
+      const { words } = await dataset();
+      const libraryTotals = new Map<string, number>();
+      for (const w of words) libraryTotals.set(w.cefr, (libraryTotals.get(w.cefr) ?? 0) + 1);
+      let estimatedKnown = 0;
+      let suggestedStart = "C2";
+      for (const cefr of CEFR_LEVELS) {
+        const qs = questions.filter((q) => q.section === "word" && q.cefr === cefr);
+        const ok = qs.filter((q) => choiceById.get(q.id) === q.answer).length;
+        const accuracy = qs.length ? ok / qs.length : 0;
+        estimatedKnown += Math.round(accuracy * (libraryTotals.get(cefr) ?? 0));
+        if (suggestedStart === "C2" && qs.length > 0 && accuracy < 0.85) {
+          suggestedStart = cefr;
+        }
+      }
+      const strengths = sections.filter((s) => s.pct >= 80).map((s) => s.label);
+      const weaknesses = sections.filter((s) => s.pct < 60).map((s) => s.label);
+      const weakest = [...sections].sort((a, b) => a.pct - b.pct)[0];
+      const courseFor: Record<string, string> = {
+        word: "构词与猜词", chunk: "句法与造句",
+        pattern: "句法与造句", listening: "听力课",
+      };
+      let recommendation: string;
+      let suggestedCourseName: string | null = null;
+      if (scorePct >= 85) {
+        recommendation = "继续当前节奏，可微增每日量或读挑战级短文";
+      } else if (scorePct >= 70) {
+        recommendation = `继续当前每日量，先补${weakest?.label ?? "弱项"}`;
+        suggestedCourseName = weakest ? (courseFor[weakest.section] ?? null) : null;
+      } else {
+        recommendation = `建议减新词约 30% 先稳正确率，并补${weakest?.label ?? "弱项"}（每日量去课程详情改，不自动改）`;
+        suggestedCourseName = weakest ? (courseFor[weakest.section] ?? null) : null;
+      }
+      const activeDays = await activeLearningDays(ctx);
+      const previousRow = (await db
+        .select()
+        .from(schema.stageAssessments)
+        .orderBy(desc(schema.stageAssessments.id)))[0];
+      const [inserted] = await db
+        .insert(schema.stageAssessments)
+        .values({
+          milestone: args.milestone,
+          localDate: args.localDate,
+          activeDays,
+          total, correct, scorePct, estimatedKnown, suggestedStart,
+          sectionsJson: JSON.stringify(sections),
+          strengthsJson: JSON.stringify(strengths),
+          weaknessesJson: JSON.stringify(weaknesses),
+          recommendation,
+          suggestedCourseName,
+          createdAt: new Date(),
+        })
+        .returning();
+      if (!inserted) throw new Error("阶段报告保存失败");
+      // 答错回流（批1）：逐题错答入错误日志，不改进度排期。
+      for (const q of questions) {
+        const choice = choiceById.get(q.id) ?? "";
+        if (choice === q.answer) continue;
+        const [rawKind, ...rest] = q.id.split(":");
+        const itemId = rest.join(":");
+        const kind = rawKind === "listening" ? "word" : (rawKind ?? "");
+        if (!["word", "chunk", "pattern"].includes(kind) || !itemId) continue;
+        const tc = await itemTitleCorrect(ctx, kind as GradeKind, itemId);
+        await recordError(ctx, {
+          kind, itemId, title: tc.title, correctText: tc.correctText,
+          errorType: q.section === "listening" ? "listening" : q.section === "chunk" ? "chunk" : "meaning",
+          sourceMode: "assessment", localDate: args.localDate,
+          wrongText: choice ? `阶段评估选了「${choice}」` : "阶段评估未作答",
+        });
+      }
+      await db.insert(schema.reviewLog).values({
+        kind: "knowledge",
+        itemId: `stage-${args.milestone}`,
+        mode: "assessment",
+        grade: scorePct >= 70 ? "good" : "hard",
+        correct: scorePct >= 70 ? 1 : 0,
+        eventType: "practice",
+        localDate: args.localDate,
+      });
+      ctx.invalidateQueries();
+      const previous = previousRow ? assessmentReportOut(previousRow) : null;
+      return {
+        report: assessmentReportOut(inserted),
+        previous,
+        scoreDelta: previous ? scorePct - previous.scorePct : null,
+        estimatedDelta: previous ? estimatedKnown - previous.estimatedKnown : null,
+        review,
+      };
+    },
+  }),
+
+  // 【内部治理·一次性状态对齐，界面无入口】负荷漂移修复：把备考
+  // 目标课恢复为当前主课唯一在学每日 12，其余课程移出在学。只改
+  // courses.active/archived/daily_amount 与 settings 当前课/目标
+  // 画像；全部进度、课程结构与引用、删除墓碑一律不动（移出在学
+  // 不是删除，不写墓碑、可随时再加入）。改动前先存全量快照，
+  // 可用 undoRestore 整批撤销；已对齐时幂等不写不存快照。
+  restoreExamSoleActive: defineAction({
+    description:
+      "【内部治理·一次性状态对齐，界面无入口】恢复备考目标课为当前主课唯一在学每日12条：改动前先存全量备份快照，其余在学课程只移出在学（课程与全部进度保留、不写删除墓碑、可再加入），目标画像同步为备考；已对齐时幂等不改。返回快照 id、移出清单与在学每日合计。",
+    request: z.object({ localDate }),
+    response: z.object({
+      snapshotId: z.string(),
+      alreadyAligned: z.boolean(),
+      currentCourseId: z.string(),
+      currentCourseName: z.string(),
+      dailyAmount: z.number(),
+      deactivated: z.array(z.object({
+        id: z.string(), name: z.string(), dailyAmount: z.number(),
+      })),
+      activeDailyTotal: z.number(),
+    }),
+    async handler(ctx, args) {
+      await ensureBuiltinCourses(ctx);
+      const db = ctx.db<typeof schema>();
+      const settings = await loadSettings(ctx);
+      const rows = await db.select().from(schema.courses);
+      const exam = rows.find((r) => r.id === "goal-备考");
+      if (!exam) throw new Error("没有备考目标课，无法对齐");
+      const others = rows.filter((r) => r.id !== exam.id && r.active !== 0);
+      const alreadyAligned =
+        settings.currentCourseId === exam.id &&
+        exam.active !== 0 &&
+        exam.archived === 0 &&
+        exam.dailyAmount === 12 &&
+        others.length === 0;
+      if (alreadyAligned) {
+        return {
+          snapshotId: "",
+          alreadyAligned: true,
+          currentCourseId: exam.id,
+          currentCourseName: exam.name,
+          dailyAmount: exam.dailyAmount,
+          deactivated: [],
+          activeDailyTotal: exam.dailyAmount,
+        };
+      }
+      const { payload } = await collectBackup(ctx, args.localDate);
+      const snapshotId = `snap-exam-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      await db.insert(schema.backupSnapshots).values({
+        id: snapshotId,
+        label: `恢复备考唯一在学前快照 ${args.localDate}`,
+        payloadJson: JSON.stringify(payload),
+        undone: 0,
+        createdAt: new Date(),
+      });
+      const now = new Date();
+      await db
+        .update(schema.courses)
+        .set({ active: 1, archived: 0, dailyAmount: 12, updatedAt: now })
+        .where(eq(schema.courses.id, exam.id));
+      for (const other of others) {
+        await db
+          .update(schema.courses)
+          .set({ active: 0, updatedAt: now })
+          .where(eq(schema.courses.id, other.id));
+      }
+      await db
+        .update(schema.settings)
+        .set({
+          currentCourseId: exam.id,
+          goalProfile: "备考",
+          updatedAt: now,
+        })
+        .where(eq(schema.settings.id, 1));
+      ctx.invalidateQueries();
+      return {
+        snapshotId,
+        alreadyAligned: false,
+        currentCourseId: exam.id,
+        currentCourseName: exam.name,
+        dailyAmount: 12,
+        deactivated: others.map((r) => ({
+          id: r.id, name: r.name, dailyAmount: r.dailyAmount,
+        })),
+        activeDailyTotal: 12,
+      };
+    },
+  }),
+
+  rebuildSkillCourses: defineAction({
+    description:
+      "显式重建四门技能课（阅读/听力/口语/写作）：先存备份快照、清除四门删除墓碑，再把每门替换为能力阶梯×材料任务（阅读24短文/听力24脚本/口语24话题场景卡/写作20题目卡，结构化 payload+显式 skillChain，纯方法条目不进队列）；条目 id 确定性保留进度，不改当前课/在学/既有每日量，新建课不加入在学不抢主线；返回对账报告。自动导入与重构不会调用它，已删课程默认不复活。",
+    request: z.object({ localDate }),
+    response: z.object({
+      snapshotId: z.string(),
+      tombstonesCleared: z.number(),
+      courses: z.array(z.object({
+        name: z.string(), chain: z.string(), courseId: z.string(),
+        created: z.boolean(), before: z.number(), after: z.number(),
+        removedRefs: z.number(),
+      })),
+      currentCourseName: z.string(),
+      activeDailyTotal: z.number(),
+    }),
+    async handler(ctx, args) {
+      const result = await rebuildSkillCoursesCore(ctx, args.localDate);
+      await clearCourseSessions(ctx, result.courses.map((c) => c.courseId));
+      ctx.invalidateQueries();
+      return result;
+    },
+  }),
+
+  joinSuggestedCourse: defineAction({
+    description:
+      "一键把建议技能课加入在学（不存在先幂等导入预置/全书课）：只加在学不设当前、不改每日量与备考主课。",
+    request: z.object({ courseName: z.string().trim().min(1).max(60) }),
+    response: z.object({
+      courseId: z.string(), courseName: z.string(), alreadyActive: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      let course = (await db.select().from(schema.courses))
+        .find((c) => c.name === args.courseName && c.archived === 0);
+      if (!course) {
+        // 显式一键加入：清除该课墓碑；技能课缺失走显式重建（新材料任务版），
+        // 其余走重构补齐。
+        await clearCourseTombstones(ctx, [args.courseName]);
+        if (["阅读课", "听力课", "口语产出", "写作课"].includes(args.courseName)) {
+          await rebuildSkillCoursesCore(ctx, "2026-12-21");
+        } else {
+          await restructureCoursesCore(ctx);
+        }
+        course = (await db.select().from(schema.courses))
+          .find((c) => c.name === args.courseName && c.archived === 0);
+      }
+      if (!course) throw new Error(`没有找到「${args.courseName}」`);
+      const alreadyActive = course.active !== 0;
+      if (!alreadyActive) {
+        await db
+          .update(schema.courses)
+          .set({ active: 1, updatedAt: new Date() })
+          .where(eq(schema.courses.id, course.id));
+        ctx.invalidateQueries();
+      }
+      return { courseId: course.id, courseName: course.name, alreadyActive };
+    },
+  }),
+
+  checkCourseBadges: defineAction({
+    description:
+      "结算课程单元/整课完成徽章（克制版）：单元全部已学或整课学完时幂等发徽章，返回本次新得与本课全部徽章；只发徽章不改进度。",
+    request: z.object({
+      courseId: z.string().min(1).max(80),
+      localDate,
+    }),
+    response: z.object({
+      newBadges: z.array(z.object({
+        id: z.string(), title: z.string(), unitId: z.string().nullable(),
+      })),
+      badges: z.array(z.object({
+        id: z.string(), title: z.string(), unitId: z.string().nullable(),
+        earnedLocalDate: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const result = await awardBadges(ctx, args.courseId, args.localDate);
+      if (result.newBadges.length > 0) ctx.invalidateQueries();
+      return result;
+    },
+  }),
+
+  getPhonicsSeedWords: defineAction({
+    description:
+      "拼读判型生词种子：优先抽用户生词本真实生词（带拼读数据），按随机种子打乱并给出每个词的主音节类型与切分；生词不足时明示数量，客户端用题库补齐。只读不记账。",
+    request: z.object({
+      seed: z.string().min(1).max(80),
+      count: z.number().int().min(1).max(20).default(8),
+    }),
+    response: z.object({
+      words: z.array(z.object({
+        wordId: z.number(), word: z.string(), meaningsZh: z.string(),
+        syllableType: z.string(), syllables: z.string(),
+      })),
+      newBookTotal: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const settings = await loadSettings(ctx);
+      const { wordById, phonicsByWordId } = await dataset();
+      const typeLabel: Record<string, string> = {
+        closed: "闭音节短元音", open: "开音节长元音", vce: "magic e",
+        vowelTeam: "元音组合", rControlled: "r 控制音节",
+        consonantLe: "辅音 + le",
+      };
+      const wp = await db.select().from(schema.wordProgress);
+      const candidates = wp
+        .filter((p) => p.familiarity === "new")
+        .map((p) => wordById.get(p.wordId))
+        .filter((w): w is Word => Boolean(w))
+        .filter((w) => /^[a-z]+$/.test(w.word))
+        .map((w) => {
+          const phonics = phonicsByWordId.get(w.id);
+          const record =
+            settings.accent === "en-GB"
+              ? (phonics?.uk.syllables.length ? phonics.uk : phonics?.us)
+              : (phonics?.us.syllables.length ? phonics.us : phonics?.uk);
+          const syllables = record?.syllables ?? [];
+          // 主音节 = 重读音节（stress 1），无标记取第一个有类型的。
+          const main =
+            syllables.find((s) => s.stress === 1 && typeLabel[s.type]) ??
+            syllables.find((s) => typeLabel[s.type]);
+          return main
+            ? {
+                wordId: w.id, word: w.word,
+                meaningsZh: firstMeaning(w.meaningsZh),
+                syllableType: typeLabel[main.type] as string,
+                syllables: syllables.map((s) => s.text).join("-"),
+              }
+            : null;
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+      return {
+        words: seededShuffle(candidates, `phonics-seed:${args.seed}`).slice(0, args.count),
+        newBookTotal: candidates.length,
+      };
+    },
+  }),
+
+
+  getMorphologySeedWords: defineAction({
+    description:
+      "猜词拆解生词种子：优先抽用户生词本中能拆出 36 词根之一的真实生词（带词根与词族），不足时用错误日志里的词补；按随机种子打乱。只读不记账，客户端题库补齐剩余题目。",
+    request: z.object({
+      seed: z.string().min(1).max(80),
+      count: z.number().int().min(1).max(20).default(6),
+    }),
+    response: z.object({
+      words: z.array(z.object({
+        wordId: z.number(), word: z.string(), meaningsZh: z.string(),
+        root: z.string(), rootMeaning: z.string(), family: z.array(z.string()),
+        source: z.string(),
+      })),
+      newBookTotal: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { wordById, words } = await dataset();
+      const byName = new Map(words.map((w) => [w.word.toLowerCase(), w]));
+      const seen = new Set<number>();
+      const candidates: {
+        wordId: number; word: string; meaningsZh: string;
+        root: string; rootMeaning: string; family: string[]; source: string;
+      }[] = [];
+      const push = (word: Word | undefined, source: string) => {
+        if (!word || seen.has(word.id) || !/^[a-z]+$/.test(word.word)) return;
+        const root = rootForWord(word.word);
+        if (!root) return;
+        seen.add(word.id);
+        candidates.push({
+          wordId: word.id,
+          word: word.word,
+          meaningsZh: firstMeaning(word.meaningsZh),
+          root: root.root,
+          rootMeaning: root.meaning,
+          family: root.family.map(([f]) => f),
+          source,
+        });
+      };
+      const wp = await db.select().from(schema.wordProgress);
+      for (const row of wp) {
+        if (row.familiarity === "new") push(wordById.get(row.wordId), "生词本");
+      }
+      const newBookTotal = candidates.length;
+      if (candidates.length < args.count) {
+        const errors = await db.select().from(schema.errorLog);
+        for (const e of errors) {
+          if (e.kind === "word") push(byName.get(e.title.toLowerCase()), "错误日志");
+        }
+      }
+      return {
+        words: seededShuffle(candidates, `morphology-seed:${args.seed}`).slice(0, args.count),
+        newBookTotal,
       };
     },
   }),

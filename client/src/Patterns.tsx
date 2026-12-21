@@ -1,19 +1,14 @@
-// 句型练习：简化五步闭环（学 → 槽位填空选 → 拼，结算可造句）适配层。
+// 句型详情页（练习统一走课程队列，旧句型会话组件已删）。
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "./api";
-import {
-FiveStepSession,
-fiveStepEntry,
-type FiveStepEntry,
-} from "./FiveStep";
 import { ChunkPhonicsTitle } from "./Phonics";
 import { AddToCourseButton } from "./AddToCourse";
 import { StarButton } from "./StarButton";
 import {
+ActiveBadge,
 Badge,
 DecisionBar,
-EmptyState,
 ErrorState,
 FamiliarityMarks,
 Loading,
@@ -24,146 +19,20 @@ SpeakButtons,
 STATUS_LABELS,
 effectiveConfidence,
 todayLocal,
-tzOffsetMinutes,
-type PatternItem,
 } from "./shared";
-
-function toEntry(item: PatternItem): FiveStepEntry {
-  return fiveStepEntry({
-    kind: "pattern",
-    id: item.pattern.id,
-    title: item.pattern.pattern,
-    meaningsZh: item.pattern.meaningsZh,
-    ipaUk: "",
-    ipaUs: "",
-    cefr: item.pattern.cefr,
-    facet: `${item.pattern.group} · ${item.pattern.category}`,
-    exampleEn: item.pattern.example1En,
-    exampleZh: item.pattern.example1Zh,
-    example2En: item.pattern.example2En,
-    example2Zh: item.pattern.example2Zh,
-    isNew: item.isNew,
-    suggestedDepth: "D2",
-    progress: item.progress,
-    gradePreviews: item.gradePreviews,
-    detail: item.pattern,
-  });
-}
-
-export function PatternSession({
-  nonce,
-  extra = false,
-  paused = false,
-  onExit,
-  onAgain,
-  onOpenWord,
-}: {
-  nonce: number;
-  extra?: boolean;
-  paused?: boolean;
-  onExit: () => void;
-  onAgain: (extra: boolean) => void;
-  onOpenWord?: (id: number) => void;
-}) {
-  const today = todayLocal();
-  const queue = useQuery({
-    queryKey: ["pattern-queue", nonce],
-    queryFn: () =>
-      api.getPatternQueue({ localDate: today, tzOffsetMinutes: tzOffsetMinutes(), extra }),
-    staleTime: Infinity,
-  });
-  const wrap = "mx-auto w-full max-w-[720px] px-4 sm:px-6 lg:max-w-[980px] lg:px-8";
-  if (queue.error) {
-    return (
-      <div className={wrap}>
-        <NavHeader title="句型练习" backLabel="退出句型练习" onBack={onExit} />
-        <ErrorState message={queue.error.message} onRetry={() => queue.refetch()} />
-      </div>
-    );
-  }
-  const dailyDone = Boolean(
-    queue.data &&
-      queue.data.dailySetting > 0 &&
-      queue.data.todayDone >= queue.data.dailySetting &&
-      queue.data.dueTotal === 0 &&
-      !extra,
-  );
-  return (
-    <FiveStepSession
-      sessionKey="five-pattern-session-v2"
-      title="句型练习"
-      backLabel="退出句型练习"
-      paused={paused}
-      initialEntries={queue.data ? queue.data.items.map(toEntry) : null}
-      emptyState={
-        <EmptyState
-          title={
-            dailyDone
-              ? "今日句型目标已达成"
-              : queue.data?.dailySetting === 0 && !extra
-                ? "句型课每日量为 0"
-                : "句型都练完了"
-          }
-          hint={
-            dailyDone
-              ? `今日已练 ${queue.data?.todayDone}/${queue.data?.dailySetting} 条，且没有到期句型。想多练就明确加练一组，不会悄悄超量。`
-              : queue.data?.dailySetting === 0 && !extra
-                ? "句型课每日量为 0，只练到期；现在没有到期的"
-                : "400 个句型（搭配 300 + 语法 100）已全部进入复习队列，到期后会再出现。"
-          }
-          action={
-            <div className="flex flex-wrap justify-center gap-2">
-              <button
-                type="button"
-                onClick={onExit}
-                className="min-h-12 rounded-[14px] bg-[var(--accent)] px-5 py-3 font-semibold text-[var(--on-accent)]"
-              >
-                回到今日
-              </button>
-              {(dailyDone || (queue.data?.dailySetting === 0 && !extra)) && (
-                <button
-                  type="button"
-                  onClick={() => onAgain(true)}
-                  className="min-h-12 rounded-[14px] bg-[var(--fill)] px-5 py-3 font-semibold"
-                >
-                  加练一组
-                </button>
-              )}
-            </div>
-          }
-        />
-      }
-      doneTitle="这一组句型练完了"
-      doneHint=""
-      againLabel="加练一组"
-      onExit={onExit}
-      onAgain={() => onAgain(true)}
-      onOpenWord={onOpenWord}
-      onGrade={(entry, grade, sentence, responseMs) =>
-        api.gradeItem({
-          kind: "pattern",
-          id: entry.item.id,
-          grade,
-          mode: "pattern",
-          ...(responseMs != null ? { responseMs } : {}),
-          ...(sentence ? { sentence } : {}),
-          ...(entry.requeues > 0 ? { requeue: true } : {}),
-          localDate: today,
-          tzOffsetMinutes: tzOffsetMinutes(),
-        })
-      }
-    />
-  );
-}
 
 export function PatternDetail({
   patternId,
   onBack,
   onOpenWord,
+  onOpenChunk,
+  onOpenPattern,
 }: {
   patternId: string;
   onBack: () => void;
   onOpenWord?: (id: number) => void;
+  onOpenChunk?: (id: string) => void;
+  onOpenPattern?: (id: string) => void;
 }) {
   const queryClient = useQueryClient();
   const data = useQuery({
@@ -248,6 +117,7 @@ export function PatternDetail({
             </div>
             <div className="mt-3 flex flex-wrap items-center gap-1.5">
               <Badge>{data.data.pattern.cefr}</Badge>
+              {data.data.active && <ActiveBadge />}
               <Badge tone="accent">{data.data.pattern.group}</Badge>
               <Badge>{data.data.pattern.category}</Badge>
               {data.data.pattern.subcategory && (
@@ -258,7 +128,7 @@ export function PatternDetail({
               )}
             </div>
             <div className="mt-4">
-              <PatternBody pattern={data.data.pattern} onOpenWord={onOpenWord} />
+              <PatternBody pattern={data.data.pattern} onOpenWord={onOpenWord} onOpenChunk={onOpenChunk} onOpenPattern={onOpenPattern} />
             </div>
           </article>
           {notice && (

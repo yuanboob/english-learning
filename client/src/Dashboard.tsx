@@ -4,7 +4,8 @@
 // 还需天数 = ceil(剩余未学 / 每日量)，预计学完日 = 今天 + 天数 - 1；
 // 每日量为 0 不推算。反向选目标日期：每日量 = ceil(剩余 / 含今天的天数)。
 import { useQuery } from "@tanstack/react-query";
-import { Play } from "lucide-react";
+import { ChevronRight, Play } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { FiveStepSession, fiveStepEntry, type FiveStepKind } from "./FiveStep";
 import {
@@ -176,11 +177,26 @@ export function ReviewCalendar({
   onSelect?: (date: string | null) => void;
 }) {
   const today = todayLocal();
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [showHint, setShowHint] = useState(false);
+  const updateHint = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    setShowHint(el.scrollLeft + el.clientWidth < el.scrollWidth - 8);
+  };
+  useEffect(() => {
+    updateHint();
+    window.addEventListener("resize", updateHint);
+    return () => window.removeEventListener("resize", updateHint);
+  }, [days.length]);
   return (
+    <div className="relative">
     <div
+      ref={scrollRef}
+      onScroll={updateHint}
       className="-mx-1 flex gap-1.5 overflow-x-auto px-1 pb-1"
       role={onSelect ? "group" : undefined}
-      aria-label={`未来 ${days.length} 天到期预测，今天含逾期`}
+      aria-label={`未来 ${days.length} 天到期预测，今天含逾期，可横向滑动`}
     >
       {days.map((d) => {
         const date = new Date(`${d.date}T00:00:00`);
@@ -189,7 +205,7 @@ export function ReviewCalendar({
         const label = `${isToday ? "今天（含逾期）" : formatDateZh(d.date)}到期 ${d.due} 项${d.words !== undefined ? `，单词 ${d.words}、词块 ${d.chunks ?? 0}、句型 ${d.patterns ?? 0}${d.custom ? `、自定义 ${d.custom}` : ""}` : ""}`;
         const inner = (
           <>
-            <span className="block text-[11px] leading-tight opacity-70">
+            <span className="block text-[12px] leading-tight">
               {isToday ? "今天" : `周${WEEKDAYS[date.getDay()]}`}
             </span>
             <span className="block text-[13px] font-semibold leading-tight">
@@ -231,6 +247,15 @@ export function ReviewCalendar({
         );
       })}
     </div>
+    {showHint && (
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-y-0 right-0 flex w-10 items-center justify-end bg-gradient-to-l from-[var(--surface)] via-[var(--surface)]/70 to-transparent pr-0.5"
+      >
+        <ChevronRight size={16} className="text-[var(--dim)]" />
+      </div>
+    )}
+    </div>
   );
 }
 
@@ -265,7 +290,7 @@ export function DueDayPanel({
   if (data.error) {
     return <ErrorState message={data.error.message} onRetry={() => data.refetch()} />;
   }
-  const { counts, items, truncated, isToday } = data.data;
+  const { counts, items, truncated, isToday, queueCount, batchCount, remainingAfterBatch } = data.data;
   if (counts.total === 0) {
     return (
       <p className="py-2 text-sm text-[var(--dim)]">
@@ -288,18 +313,21 @@ export function DueDayPanel({
       <div className="flex flex-wrap items-center gap-2">
         <p className="min-w-0 flex-1 text-sm font-medium">
           {isToday ? "今天" : formatDateZh(date)}到期 {counts.total} 项
+          {batchCount > 1 && (
+            <span className="text-[var(--dim)]"> · 本组 {queueCount}，分 {batchCount} 组</span>
+          )}
         </p>
         <button
           type="button"
           onClick={() => onStart(date)}
           aria-label={
             isToday
-              ? `开始复习这一组到期项，共 ${counts.total} 项`
-              : `提前练习 ${formatDateZh(date)} 到期组，共 ${counts.total} 项`
+              ? `开始复习本组 ${queueCount} 项${batchCount > 1 ? `，共 ${counts.total} 项分 ${batchCount} 组，余 ${remainingAfterBatch} 项下一组` : ""}`
+              : `提前练习 ${formatDateZh(date)} 到期组，本组 ${queueCount} 项${batchCount > 1 ? `，共 ${counts.total} 项分 ${batchCount} 组` : ""}`
           }
           className="inline-flex min-h-11 items-center gap-1.5 rounded-[12px] bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[var(--on-accent)]"
         >
-          <Play size={15} /> {isToday ? "开始复习" : "提前练习"}
+          <Play size={15} /> {isToday ? "开始复习" : "提前练习"}{batchCount > 1 ? ` 本组 ${queueCount}` : ""}
         </button>
       </div>
       {!isToday && (
@@ -362,6 +390,7 @@ export function DueDaySession({
   courseId,
   paused = false,
   onExit,
+  exitLabel = "退出复习",
   onAgain,
   onOpenWord,
   onOpenChunk,
@@ -371,6 +400,7 @@ export function DueDaySession({
   courseId?: string;
   paused?: boolean;
   onExit: () => void;
+  exitLabel?: string;
   onAgain: () => void;
   onOpenWord?: (id: number) => void;
   onOpenChunk?: (id: string) => void;
@@ -393,7 +423,7 @@ export function DueDaySession({
   if (queue.error) {
     return (
       <div className={wrap}>
-        <NavHeader title="到期复习" backLabel="退出复习" onBack={onExit} />
+        <NavHeader title="到期复习" backLabel={exitLabel} onBack={onExit} />
         <ErrorState message={queue.error.message} onRetry={() => queue.refetch()} />
       </div>
     );
@@ -402,7 +432,7 @@ export function DueDaySession({
     <FiveStepSession
       sessionKey={`five-dueday-${courseId ?? "all"}-${date}-v2`}
       title={isToday ? "今日到期复习" : `${formatDateZh(date)}到期 · 提前练习`}
-      backLabel="退出复习"
+      backLabel={exitLabel}
       paused={paused}
       initialEntries={
         queue.data
@@ -418,6 +448,9 @@ export function DueDaySession({
                 facet: item.facet,
                 unitTitle: item.unitTitle,
                 note: item.note,
+                itemType: item.itemType,
+                taskType: item.taskType,
+                skillChain: (item as { skillChain?: string | null }).skillChain ?? null,
                 exampleEn: item.exampleEn,
                 exampleZh: item.exampleZh,
                 example2En: item.example2En,
@@ -454,7 +487,7 @@ export function DueDaySession({
       onOpenWord={onOpenWord}
       onOpenChunk={onOpenChunk}
       onOpenPattern={onOpenPattern}
-      onGrade={(entry, grade, sentence, responseMs, depth) =>
+      onGrade={(entry, grade, sentence, responseMs, depth, extra) =>
         api.gradeItem({
           kind: entry.item.kind,
           id: entry.item.id,
@@ -464,6 +497,10 @@ export function DueDaySession({
           ...(responseMs != null ? { responseMs } : {}),
           ...(sentence ? { sentence } : {}),
           ...(entry.requeues > 0 ? { requeue: true } : {}),
+          ...(extra?.spokeCorrect ? { spokeCorrect: true } : {}),
+          ...(extra?.mistakes?.length ? { mistakes: extra.mistakes } : {}),
+          ...(extra?.taskMeta ? { taskMeta: extra.taskMeta } : {}),
+          ...(extra?.taskErrors?.length ? { taskErrors: extra.taskErrors } : {}),
           localDate: today,
           tzOffsetMinutes: tzOffsetMinutes(),
         })

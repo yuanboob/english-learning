@@ -38,6 +38,7 @@ FILES = [
     "scripts/pack-source.py",
     "scripts/phonics-core.ts",
     "scripts/generate-phonics.ts",
+    "scripts/regression-test.ts",
 ]
 
 # Directories copied recursively (source only). The generated zip itself

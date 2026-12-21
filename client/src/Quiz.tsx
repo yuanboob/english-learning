@@ -185,6 +185,7 @@ export function QuizSession({
           scopeNote: restoredScopeNote || data.data?.scopeNote || "",
           started,
           limitSec,
+          remainSec,
           index,
           picked,
           typed,
@@ -201,6 +202,7 @@ export function QuizSession({
       setRestoredScopeNote(snap.scopeNote);
       setStarted(snap.started);
       setLimitSec(snap.limitSec);
+      setRemainSec(snap.remainSec ?? null);
       setIndex(snap.index);
       setPicked(snap.picked);
       setTyped(snap.typed);
@@ -226,7 +228,7 @@ export function QuizSession({
 
   useEffect(() => {
     if (!started || limitSec === 0 || finishedRef.current) return;
-    setRemainSec(limitSec);
+    setRemainSec((prev) => prev ?? limitSec);
     const timer = window.setInterval(() => {
       setRemainSec((prev) => {
         if (prev === null) return prev;

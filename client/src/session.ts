@@ -113,3 +113,44 @@ export function useSessionSnapshot<T extends SessionSnapshotBase>(
 
   return { ready, restored, clear };
 }
+
+/** 任务内判分状态恢复：单字段持久化（键含条目/范围），跨天失效。 */
+export function usePersistedState<T>(
+  key: string,
+  initial: T,
+): [T, (value: T | ((prev: T) => T)) => void] {
+  const [value, setValue] = useState<T>(initial);
+  const touchedRef = useRef(false);
+  const readyRef = useRef(false);
+  useEffect(() => {
+    let cancelled = false;
+    api.getSessionState({ key }).then((res) => {
+      if (cancelled) return;
+      readyRef.current = true;
+      if (!res.stateJson || touchedRef.current) return;
+      try {
+        const parsed = JSON.parse(res.stateJson) as { localDate?: string; value?: T };
+        if (parsed.localDate === todayLocal() && "value" in parsed) {
+          setValue(parsed.value as T);
+        }
+      } catch { /* 损坏当新状态 */ }
+    }).catch(() => { readyRef.current = true; });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    if (!readyRef.current || !touchedRef.current) return;
+    const timer = window.setTimeout(() => {
+      void api.saveSessionState({
+        key,
+        stateJson: JSON.stringify({ localDate: todayLocal(), value }),
+      }).catch(() => undefined);
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [key, value]);
+  const set = (next: T | ((prev: T) => T)) => {
+    touchedRef.current = true;
+    setValue(next as never);
+  };
+  return [value, set];
+}
