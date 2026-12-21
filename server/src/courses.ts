@@ -117,6 +117,35 @@ createdAt: now,
 updatedAt: now,
 });
 }
+// 起始层/目标画像与所选课程对齐（只读展示的真值）：当前课是
+// CEFR/目标课时同步对应字段；画像未定但已有在学目标课时与之对齐。
+// 只在不一致时写，不动学习数据。
+{
+const rows = await db.select().from(schema.courses);
+const patch: { startCefr?: string; goalProfile?: string } = {};
+const currentId = settings.currentCourseId ?? "";
+if (currentId.startsWith("cefr-")) {
+const level = currentId.slice(5);
+if (level && settings.startCefr !== level) patch.startCefr = level;
+}
+if (currentId.startsWith("goal-")) {
+const goal = currentId.slice(5);
+if (goal && settings.goalProfile !== goal) patch.goalProfile = goal;
+} else if (settings.goalProfile === "未定") {
+const activeGoal = ["备考", "职场", "口语", "学术"].find((goal) =>
+rows.some(
+(r) => r.id === `goal-${goal}` && r.active !== 0 && r.archived === 0,
+),
+);
+if (activeGoal) patch.goalProfile = activeGoal;
+}
+if (patch.startCefr || patch.goalProfile) {
+await db
+.update(schema.settings)
+.set({ ...patch, updatedAt: new Date() })
+.where(eq(schema.settings.id, 1));
+}
+}
 }
 
 export async function getCourseRow(

@@ -1,4 +1,4 @@
-import { ChevronLeft, Volume2 } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, Volume2 } from "lucide-react";
 import {
 useCallback,
 useEffect,
@@ -55,8 +55,7 @@ export function todayLocal(): string {
  * D1 学+选 ≈1.0 min, D2 学+读+选+拼 ≈2.2, D3 五步+造句 ≈3.4; auto uses
  * the D2-weighted average. Turning the read step off subtracts its time.
  * Chunk/pattern simplified loops keep their own coefficients; due review
- * uses the same depth scale at a slightly faster recall pace. Used only
- * to warn when settings drift apart — never to change them.
+ * uses the same depth scale at a slightly faster recall pace.
  */
 export const LOAD_MINUTES = {
   depth: { D1: 1.0, D2: 2.2, D3: 3.4, auto: 2.2 },
@@ -66,16 +65,37 @@ export const LOAD_MINUTES = {
   readStep: 0.35,
 };
 export type LearningIntensity = "auto" | "D1" | "D2" | "D3";
-export function loadEstimate(
+
+export interface CourseLoadCourse {
+  id: string;
+  dailyAmount: number;
+  active: boolean;
+  archived: boolean;
+  total: number;
+  kinds: { word: number; chunk: number; pattern: number; custom: number };
+}
+
+/**
+ * 负荷估算只认课程口径（设置真值归一后全局每日量不再是真值）：
+ * 当前课今日新词 + 其他在学课程每日量 + 本课到期复习。
+ * 每条分钟数按课程条目构成加权（词/自定义走深度系数、词块 1.5、
+ * 句型 2.0），到期复习走复习系数。今日页与「我的」共用本函数，
+ * 两处数字一致；只用于提醒超载，不自动改任何设置。
+ */
+export function courseLoadEstimate(
   settings: {
-    dailyNew: number;
     dailyMinutes: number;
-    chunkDaily: number;
-    patternDaily: number;
     learningIntensity?: string;
     readStepEnabled?: boolean;
   },
-  dueCount = 0,
+  args: {
+    currentId: string | null;
+    /** 当前课今日新词（与课程队列同一取法）；未知时传每日量。 */
+    currentTodayNew: number;
+    /** 本课到期数。 */
+    due: number;
+    courses: CourseLoadCourse[];
+  },
 ) {
   const intensity = (
     ["auto", "D1", "D2", "D3"].includes(settings.learningIntensity ?? "")
@@ -92,38 +112,151 @@ export function loadEstimate(
     LOAD_MINUTES.reviewDepth[intensity] -
       (readOff ? LOAD_MINUTES.readStep * 0.8 : 0),
   );
-  const newMinutes = settings.dailyNew * newWordPerItem;
-  const chunkPatternMinutes =
-    settings.chunkDaily * LOAD_MINUTES.chunk +
-    settings.patternDaily * LOAD_MINUTES.pattern;
-  const reviewMinutes = dueCount * reviewPerItem;
-  const estimatedMinutes = Math.round(newMinutes + chunkPatternMinutes + reviewMinutes);
-  const suggestedNew = Math.max(
-    1,
-    Math.round(
-      (settings.dailyMinutes - chunkPatternMinutes - reviewMinutes) /
-        newWordPerItem,
-    ),
+  const perItem = (course: CourseLoadCourse | undefined): number => {
+    if (!course || course.total <= 0) return newWordPerItem;
+    const k = course.kinds;
+    return (
+      ((k.word + k.custom) * newWordPerItem +
+        k.chunk * LOAD_MINUTES.chunk +
+        k.pattern * LOAD_MINUTES.pattern) /
+      course.total
+    );
+  };
+  const current = args.courses.find((c) => c.id === args.currentId);
+  const otherActive = args.courses.filter(
+    (c) => c.active && !c.archived && c.id !== args.currentId,
   );
-  const overloaded = estimatedMinutes > settings.dailyMinutes * 1.15;
-  const underloaded =
-    settings.dailyMinutes >= 30 &&
-    estimatedMinutes < settings.dailyMinutes * 0.65 &&
-    settings.dailyNew < suggestedNew;
+  const currentMinutes = args.currentTodayNew * perItem(current);
+  const otherDaily = otherActive.reduce((sum, c) => sum + c.dailyAmount, 0);
+  const otherMinutes = otherActive.reduce(
+    (sum, c) => sum + c.dailyAmount * perItem(c),
+    0,
+  );
+  const reviewMinutes = args.due * reviewPerItem;
+  const estimatedMinutes = Math.round(
+    currentMinutes + otherMinutes + reviewMinutes,
+  );
+  // 在学合计含当前课（今日主课）：当前课即使被移出在学也占今日负荷。
+  const activeDailyTotal =
+    (current && !current.archived ? current.dailyAmount : 0) + otherDaily;
+  const rawSuggested = Math.floor(
+    (settings.dailyMinutes - otherMinutes - reviewMinutes) / perItem(current),
+  );
+  const suggestedCurrentDaily = Math.max(1, rawSuggested);
+  // 其他在学+到期本身已超预算时，调低当前课也对不齐，不给误导按钮。
+  const alignable = rawSuggested >= 1;
   return {
     estimatedMinutes,
-    suggestedNew,
-    overloaded,
-    underloaded,
-    newMinutes: Math.round(newMinutes),
-    chunkPatternMinutes: Math.round(chunkPatternMinutes),
+    currentMinutes: Math.round(currentMinutes),
+    otherMinutes: Math.round(otherMinutes),
     reviewMinutes: Math.round(reviewMinutes),
-    dueCount,
+    otherDaily,
+    otherActiveCount: otherActive.length,
+    activeDailyTotal,
+    suggestedCurrentDaily,
+    alignable,
+    overloaded: estimatedMinutes > settings.dailyMinutes * 1.15,
     intensity,
-    newWordPerItem: Math.round(newWordPerItem * 100) / 100,
-    reviewPerItem: Math.round(reviewPerItem * 100) / 100,
-    readStepEnabled: settings.readStepEnabled !== false,
   };
+}
+
+/** 底部弹层单选：全应用替代原生下拉，选项行 + 对勾，点遮罩/选项关闭。 */
+export function OptionSheet({
+  title,
+  options,
+  value,
+  onPick,
+  onClose,
+}: {
+  title: string;
+  options: { value: string; label: string; hint?: string }[];
+  value: string;
+  onPick: (value: string) => void;
+  onClose: () => void;
+}) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <div
+      className="fixed inset-0 z-30 flex items-end justify-center bg-black/40 sm:items-center"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      onClick={onClose}
+    >
+      <div
+        className="max-h-[75dvh] w-full max-w-[520px] overflow-y-auto rounded-t-[20px] bg-[var(--surface)] pb-safe sm:rounded-[20px]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <p className="px-5 pb-1 pt-4 text-[15px] font-semibold">{title}</p>
+        <ul className="pb-3">
+          {options.map((option) => (
+            <li key={option.value}>
+              <button
+                type="button"
+                aria-pressed={option.value === value}
+                aria-label={`${title}：${option.label}`}
+                onClick={() => {
+                  onPick(option.value);
+                  onClose();
+                }}
+                className="flex min-h-12 w-full items-center gap-2 px-5 py-2.5 text-left"
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[16px]">
+                    {option.label}
+                  </span>
+                  {option.hint && (
+                    <span className="block text-[13px] text-[var(--dim)]">
+                      {option.hint}
+                    </span>
+                  )}
+                </span>
+                {option.value === value && (
+                  <Check size={18} className="shrink-0 text-[var(--accent)]" />
+                )}
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 一行轻量选择按钮（标签 + 当前值 + 下拉箭头），点开 OptionSheet。
+ * 全应用选择控件统一用它，不再出现原生灰框下拉。
+ */
+export function PickerButton({
+  label,
+  valueLabel,
+  onClick,
+  ariaLabel,
+}: {
+  label?: string;
+  valueLabel: string;
+  onClick: () => void;
+  ariaLabel?: string;
+}) {
+  return (
+    <button
+      type="button"
+      aria-haspopup="dialog"
+      aria-label={ariaLabel ?? (label ? `${label}：${valueLabel}` : valueLabel)}
+      onClick={onClick}
+      className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-[12px] bg-[var(--fill)] px-3 py-2.5 text-left text-[15px]"
+    >
+      {label && <span className="shrink-0 text-[var(--dim)]">{label}</span>}
+      <span className="min-w-0 flex-1 truncate font-medium">{valueLabel}</span>
+      <ChevronDown size={15} className="shrink-0 text-[var(--dim)]" />
+    </button>
+  );
 }
 
 /**

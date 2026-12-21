@@ -8,6 +8,7 @@ fiveStepEntry,
 type FiveStepEntry,
 } from "./FiveStep";
 import { ChunkPhonicsTitle } from "./Phonics";
+import { AddToCourseButton } from "./AddToCourse";
 import { StarButton } from "./StarButton";
 import {
 Badge,
@@ -101,14 +102,14 @@ export function ChunkSession({
             dailyDone
               ? "今日词块目标已达成"
               : queue.data?.dailySetting === 0 && !extra
-                ? "每日词块设为 0"
+                ? "词块课每日量为 0"
                 : "词块都练完了"
           }
           hint={
             dailyDone
               ? `今日已练 ${queue.data?.todayDone}/${queue.data?.dailySetting} 条，且没有到期词块。想多练就明确加练一组，不会悄悄超量。`
               : queue.data?.dailySetting === 0 && !extra
-                ? "每日词块为 0，只练到期；现在没有到期的"
+                ? "词块课每日量为 0，只练到期；现在没有到期的"
                 : "1,100 个词块已全部进入复习队列，到期后会再出现。搭配句型在句型练习里。"
           }
           action={
@@ -314,6 +315,7 @@ export function ChunkDetail({
               <StarButton kind="chunk" id={chunkId} starred={data.data.progress?.starred ?? false} title={data.data.chunk.chunk} />
               收藏
             </span>
+            <AddToCourseButton kind="chunk" itemId={chunkId} title={data.data.chunk.chunk} />
             {data.data.progress?.familiarity && (
               <button
                 type="button"

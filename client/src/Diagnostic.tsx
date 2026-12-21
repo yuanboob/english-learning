@@ -151,11 +151,15 @@ export function Diagnostic({
     },
     onError: (e) => setNotice(`词块自检保存失败：${e.message}`),
   });
+  // 每日量只认课程：词块自检建议直接写词块课每日量。
   const applyChunkDaily = useMutation({
-    mutationFn: (chunkDaily: number) => api.updateSettings({ chunkDaily }),
-    onSuccess: (data) => {
-      setNotice(`每日词块已设为 ${data.settings.chunkDaily} 条，下一组词块练习生效。`);
+    mutationFn: (chunkDaily: number) =>
+      api.updateCourse({ courseId: "builtin-chunks", dailyAmount: chunkDaily }),
+    onSuccess: (_data, chunkDaily) => {
+      setNotice(`词块课每日量已设为 ${chunkDaily} 条，下一组词块练习生效。`);
       queryClient.invalidateQueries({ queryKey: ["home"] });
+      queryClient.invalidateQueries({ queryKey: ["courses"] });
+      queryClient.invalidateQueries({ queryKey: ["course-today"] });
     },
     onError: (e) => setNotice(`设置失败：${e.message}`),
   });
@@ -227,7 +231,7 @@ export function Diagnostic({
             <p className="mt-3 rounded-[14px] bg-[var(--fill)] p-3.5 text-sm text-[var(--dim)]">
               上次词块自检（{data.data.lastChunkCheck.takenLocalDate}）：能造句{" "}
               {data.data.lastChunkCheck.can} / {data.data.lastChunkCheck.total}，
-              建议每日词块 {data.data.lastChunkCheck.suggestedChunkDaily} 条。
+              建议词块课每日量 {data.data.lastChunkCheck.suggestedChunkDaily} 条。
             </p>
           )}
           {answers.size > 0 && !allAnswered && (
@@ -291,7 +295,7 @@ export function Diagnostic({
               {chunkScore.can < 15 ? "，建议每天练一组" : "，不错"}
               {submitChunks.isPending && " 正在保存结果…"}
               {chunkResult &&
-                ` 结果已保存：建议每日词块 ${chunkResult.suggestedChunkDaily} 条（当前设置 ${chunkResult.currentChunkDaily} 条）${
+                ` 结果已保存：建议词块课每日量 ${chunkResult.suggestedChunkDaily} 条（当前 ${chunkResult.currentChunkDaily} 条）${
                   chunkResult.markedNew > 0
                     ? `；还不能造句的 ${chunkResult.markedNew} 条已进生词本（模糊，3–5 天后抽查），会优先排进词块队列`
                     : ""
@@ -313,7 +317,7 @@ export function Diagnostic({
                     }
                     className="min-h-12 rounded-[14px] bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--on-accent)] disabled:opacity-50"
                   >
-                    把每日词块设为建议值 {chunkResult.suggestedChunkDaily} 条
+                    把词块课每日量设为建议值 {chunkResult.suggestedChunkDaily} 条
                   </button>
                 )}
               <button

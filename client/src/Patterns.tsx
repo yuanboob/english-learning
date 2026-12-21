@@ -8,6 +8,7 @@ fiveStepEntry,
 type FiveStepEntry,
 } from "./FiveStep";
 import { ChunkPhonicsTitle } from "./Phonics";
+import { AddToCourseButton } from "./AddToCourse";
 import { StarButton } from "./StarButton";
 import {
 Badge,
@@ -100,14 +101,14 @@ export function PatternSession({
             dailyDone
               ? "今日句型目标已达成"
               : queue.data?.dailySetting === 0 && !extra
-                ? "每日句型设为 0"
+                ? "句型课每日量为 0"
                 : "句型都练完了"
           }
           hint={
             dailyDone
               ? `今日已练 ${queue.data?.todayDone}/${queue.data?.dailySetting} 条，且没有到期句型。想多练就明确加练一组，不会悄悄超量。`
               : queue.data?.dailySetting === 0 && !extra
-                ? "每日句型为 0，只练到期；现在没有到期的"
+                ? "句型课每日量为 0，只练到期；现在没有到期的"
                 : "400 个句型（搭配 300 + 语法 100）已全部进入复习队列，到期后会再出现。"
           }
           action={
@@ -306,6 +307,7 @@ export function PatternDetail({
               <StarButton kind="pattern" id={patternId} starred={data.data.progress?.starred ?? false} title={data.data.pattern.pattern} />
               收藏
             </span>
+            <AddToCourseButton kind="pattern" itemId={patternId} title={data.data.pattern.pattern} />
             {data.data.progress?.familiarity && (
               <button
                 type="button"

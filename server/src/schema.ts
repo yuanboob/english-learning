@@ -6,9 +6,14 @@ import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const settings = sqliteTable("settings", {
   id: integer("id").primaryKey(),
+  // 每日量真值在课程（courses.daily_amount）。dailyNew/chunkDaily/
+  // patternDaily 是旧全局字段，只保留兼容旧备份导入与内置课首次
+  // 建行时的初始每日量，不再是真值（迁移 0018 起界面不再编辑）。
   dailyNew: integer("daily_new").notNull().default(12),
   dailyMinutes: integer("daily_minutes").notNull().default(45),
-  reviewCap: integer("review_cap").notNull().default(80),
+  // 单组复习上限：一次复习组最多取多少到期项。默认 40（迁移 0018
+  // 把旧默认 80 调为 40，自定义值不动）。
+  reviewCap: integer("review_cap").notNull().default(40),
   chunkDaily: integer("chunk_daily").notNull().default(5),
   // 每日句型练习条数。Column added in 0008_pattern_progress.
   patternDaily: integer("pattern_daily").notNull().default(5),

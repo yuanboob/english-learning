@@ -8,7 +8,6 @@ import {
 Check,
 ChevronDown,
 ChevronRight,
-Play,
 Search,
 SlidersHorizontal,
 X,
@@ -18,6 +17,7 @@ import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
 import { WordPhonicsHeader } from "./Phonics";
+import { AddToCourseButton } from "./AddToCourse";
 import { StarButton } from "./StarButton";
 import {
 Badge,
@@ -690,8 +690,6 @@ export function Library({
   onOpenWord,
   onOpenChunk,
   onOpenPattern,
-  onStartChunkSession,
-  onStartPatternSession,
   detail,
   selectedKey,
 }: {
@@ -700,8 +698,6 @@ export function Library({
   onOpenWord: (id: number) => void;
   onOpenChunk: (id: string) => void;
   onOpenPattern: (id: string) => void;
-  onStartChunkSession: () => void;
-  onStartPatternSession: () => void;
   /** Tablet right pane (master-detail); undefined on phone / unselected. */
   detail?: React.ReactNode;
   selectedKey?: string;
@@ -1232,30 +1228,6 @@ export function Library({
             className="min-h-11 px-2 py-1 text-[13px] font-medium text-[var(--accent)]"
           >
             清除全部
-          </button>
-        </div>
-      )}
-
-      {kind !== "word" && !searching && (
-        <div className="mt-3 flex items-center justify-between gap-3 rounded-[16px] bg-[var(--surface)] p-4">
-          <div className="min-w-0">
-            <p className="font-semibold">
-              {kind === "chunk" ? "词块练习" : "句型练习"}
-            </p>
-            <p className="mt-0.5 text-sm text-[var(--dim)]">
-              {kind === "chunk"
-                ? "能套 pattern 造句才算会"
-                : `搭配 ${counts?.collocationPatternTotal ?? 300} + 语法 ${counts?.grammarPatternTotal ?? 100} · 填槽造句，新学约 2:1 混排`}
-              {kindCounts.due > 0 && ` · ${kindCounts.due} 条到期抽查`}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={kind === "chunk" ? onStartChunkSession : onStartPatternSession}
-            aria-label={kind === "chunk" ? "开始词块练习" : "开始句型练习"}
-            className="inline-flex min-h-12 shrink-0 items-center gap-1.5 rounded-[12px] bg-[var(--accent)] px-4 py-2.5 font-semibold text-[var(--on-accent)]"
-          >
-            <Play size={16} /> 开始练习
           </button>
         </div>
       )}
@@ -1850,6 +1822,7 @@ export function WordDetail({
               <StarButton kind="word" id={String(wordId)} starred={data.data.progress?.starred ?? false} title={data.data.word.word} />
               收藏
             </span>
+            <AddToCourseButton kind="word" itemId={String(wordId)} title={data.data.word.word} />
             {data.data.progress?.familiarity && (
               <button
                 type="button"

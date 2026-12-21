@@ -120,6 +120,13 @@
       "when": 1797762054942,
       "tag": "0017_settings_auto_read_toggle",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1797817173824,
+      "tag": "0018_settings_truth_in_courses",
+      "breakpoints": true
     }
   ]
 }

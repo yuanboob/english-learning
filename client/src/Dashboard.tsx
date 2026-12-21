@@ -160,6 +160,7 @@ export interface ForecastDay {
   words?: number;
   chunks?: number;
   patterns?: number;
+  custom?: number;
 }
 
 const WEEKDAYS = ["日", "一", "二", "三", "四", "五", "六"];
@@ -185,7 +186,7 @@ export function ReviewCalendar({
         const date = new Date(`${d.date}T00:00:00`);
         const isToday = d.date === today;
         const selected = selectedDate === d.date;
-        const label = `${isToday ? "今天（含逾期）" : formatDateZh(d.date)}到期 ${d.due} 项${d.words !== undefined ? `，单词 ${d.words}、词块 ${d.chunks ?? 0}、句型 ${d.patterns ?? 0}` : ""}`;
+        const label = `${isToday ? "今天（含逾期）" : formatDateZh(d.date)}到期 ${d.due} 项${d.words !== undefined ? `，单词 ${d.words}、词块 ${d.chunks ?? 0}、句型 ${d.patterns ?? 0}${d.custom ? `、自定义 ${d.custom}` : ""}` : ""}`;
         const inner = (
           <>
             <span className="block text-[11px] leading-tight opacity-70">
@@ -236,19 +237,26 @@ export function ReviewCalendar({
 /** 点某天展开的到期清单（分组、可点详情、一键复习/提前练习）。 */
 export function DueDayPanel({
   date,
+  courseId,
   onOpenItem,
   onStart,
 }: {
   date: string;
-  onOpenItem: (kind: "word" | "chunk" | "pattern", itemId: string) => void;
+  /** 传了就只看该课程内的到期项（今日页口径随当前课程）。 */
+  courseId?: string;
+  onOpenItem: (
+    kind: "word" | "chunk" | "pattern" | "custom",
+    itemId: string,
+  ) => void;
   onStart: (date: string) => void;
 }) {
   const today = todayLocal();
   const data = useQuery({
-    queryKey: ["due-day", date, today],
+    queryKey: ["due-day", date, today, courseId ?? "all"],
     queryFn: () =>
       api.getDueDay({
         date,
+        ...(courseId ? { courseId } : {}),
         localDate: today,
         tzOffsetMinutes: tzOffsetMinutes(),
       }),
@@ -265,10 +273,15 @@ export function DueDayPanel({
       </p>
     );
   }
-  const groups: { kind: "word" | "chunk" | "pattern"; label: string; count: number }[] = [
+  const groups: {
+    kind: "word" | "chunk" | "pattern" | "custom";
+    label: string;
+    count: number;
+  }[] = [
     { kind: "word", label: "单词", count: counts.words },
     { kind: "chunk", label: "词块", count: counts.chunks },
     { kind: "pattern", label: "句型", count: counts.patterns },
+    { kind: "custom", label: "自定义", count: counts.custom },
   ];
   return (
     <div>
@@ -309,8 +322,13 @@ export function DueDayPanel({
                     <li key={`${item.kind}-${item.itemId}`}>
                       <button
                         type="button"
+                        disabled={g.kind === "custom"}
                         onClick={() => onOpenItem(g.kind, item.itemId)}
-                        aria-label={`查看${g.label} ${item.title}`}
+                        aria-label={
+                          g.kind === "custom"
+                            ? `${g.label} ${item.title}`
+                            : `查看${g.label} ${item.title}`
+                        }
                         className="flex min-h-11 w-full items-center gap-2 py-2 text-left"
                       >
                         <span className="headword min-w-0 shrink font-semibold">
@@ -341,6 +359,7 @@ export function DueDayPanel({
 /** 到期日五步练习：今天正式复习，未来提前练习（同一评分通道）。 */
 export function DueDaySession({
   date,
+  courseId,
   paused = false,
   onExit,
   onAgain,
@@ -349,6 +368,7 @@ export function DueDaySession({
   onOpenPattern,
 }: {
   date: string;
+  courseId?: string;
   paused?: boolean;
   onExit: () => void;
   onAgain: () => void;
@@ -359,10 +379,11 @@ export function DueDaySession({
   const today = todayLocal();
   const isToday = date <= today;
   const queue = useQuery({
-    queryKey: ["due-day-queue", date, today],
+    queryKey: ["due-day-queue", date, today, courseId ?? "all"],
     queryFn: () =>
       api.getDueDay({
         date,
+        ...(courseId ? { courseId } : {}),
         localDate: today,
         tzOffsetMinutes: tzOffsetMinutes(),
       }),
@@ -379,7 +400,7 @@ export function DueDaySession({
   }
   return (
     <FiveStepSession
-      sessionKey={`five-dueday-${date}-v2`}
+      sessionKey={`five-dueday-${courseId ?? "all"}-${date}-v2`}
       title={isToday ? "今日到期复习" : `${formatDateZh(date)}到期 · 提前练习`}
       backLabel="退出复习"
       paused={paused}

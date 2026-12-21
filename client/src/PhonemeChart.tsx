@@ -18,7 +18,7 @@ type Accent,
 } from "./shared";
 
 /**
- * 互动音标表（内容页知识专栏入口，与拼读专栏并列）：44 音素分组网格，
+ * 互动音标表（课程页知识区入口，与拼读专栏并列）：44 音素分组网格，
  * 点格开音素详情卡；英/美口音跟随主攻设置、可临时切换（差异符号
  * 直接显示在格子里，如美式 /ɑː/、/oʊ/）；顶部「跟读一遍」顺序播放
  * 全部例词可暂停续播；格子小字为已学含该音素词数（全局进度算，
@@ -92,7 +92,7 @@ export function PhonemeChart({ onBack }: { onBack: () => void }) {
 
   return (
     <div className="px-4 pb-28 sm:px-6 md:pb-12 lg:px-8">
-      <NavHeader title="互动音标表" backLabel="返回内容" onBack={onBack} />
+      <NavHeader title="互动音标表" backLabel="返回课程" onBack={onBack} />
       <div className="mx-auto w-full max-w-[760px]">
         <h1 className="large-title pt-3">互动音标表</h1>
         <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">

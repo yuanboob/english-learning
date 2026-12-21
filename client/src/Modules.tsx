@@ -36,14 +36,12 @@ speak,
 todayLocal,
 tzOffsetMinutes,
 usePrimaryAccent,
-type Home,
-type Settings,
 } from "./shared";
 
 /**
  * 知识专栏（拼读 / 句法）是基础知识内容，随时查阅：无练习项目、无
- * 进度打卡、不加入课程计划。入口在「内容」页；弹性计划（180 天参考
- * 节奏）与专栏独立，只出现在今日小卡与「我的」。
+ * 进度打卡、不加入课程计划。入口在课程页「知识」区；弹性计划（180 天参考
+ * 节奏）与专栏独立，只出现在「我的」。
  */
 
 export type PlanState = ApiResponse<typeof api, "getCourse">;
@@ -55,60 +53,6 @@ export function usePlan() {
     queryFn: () =>
       api.getCourse({ localDate: today, tzOffsetMinutes: tzOffsetMinutes() }),
   });
-}
-
-function settingsAligned(settings: Settings): boolean {
-  return (
-    settings.dailyNew === PLAN.daily.newWords &&
-    settings.chunkDaily === PLAN.daily.chunks &&
-    settings.patternDaily === PLAN.daily.patterns
-  );
-}
-
-function useAlignSettings() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: () =>
-      api.updateSettings({
-        dailyNew: PLAN.daily.newWords,
-        chunkDaily: PLAN.daily.chunks,
-        patternDaily: PLAN.daily.patterns,
-        dailyMinutes: PLAN.daily.minutes,
-      }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["home"] });
-      queryClient.invalidateQueries({ queryKey: ["course"] });
-    },
-  });
-}
-
-function AlignRow({ settings }: { settings: Settings }) {
-  const align = useAlignSettings();
-  if (settingsAligned(settings)) return null;
-  return (
-    <div className="mt-3 rounded-[14px] bg-[var(--amber-soft)] p-3.5" role="status">
-      <p className="text-sm leading-relaxed text-[var(--amber)]">
-        参考节奏建议新词 {PLAN.daily.newWords} · 词块 {PLAN.daily.chunks} · 句型{" "}
-        {PLAN.daily.patterns} · {PLAN.daily.minutes} 分钟；你当前是新词{" "}
-        {settings.dailyNew} · 词块 {settings.chunkDaily} · 句型{" "}
-        {settings.patternDaily}。只是建议，可以忽略，也可以一键对齐。
-      </p>
-      <button
-        type="button"
-        disabled={align.isPending}
-        onClick={() => align.mutate()}
-        aria-label="一键对齐每日量到参考节奏"
-        className="mt-2 min-h-11 rounded-[12px] bg-[var(--amber-fill)] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
-      >
-        {align.isPending ? "对齐中…" : "一键对齐到参考节奏"}
-      </button>
-      {align.error && (
-        <p className="mt-2 text-sm text-[var(--danger)]">
-          对齐失败：{align.error.message}
-        </p>
-      )}
-    </div>
-  );
 }
 
 function TargetBar({
@@ -146,52 +90,6 @@ function PlanTargets({ data }: { data: PlanState }) {
   );
 }
 
-/**
- * 今日页小卡：只留 180 天弹性进度与建议量。知识专栏入口在「内容」页。
- */
-export function PlanCard({ home }: { home: Home }) {
-  const plan = usePlan();
-  const data = plan.data;
-  return (
-    <section
-      className="mt-4 rounded-[20px] bg-[var(--surface)] p-5 md:col-span-12 md:mt-0 md:p-6"
-      aria-label="弹性计划"
-    >
-      <div className="flex items-baseline justify-between gap-3">
-        <p className="font-semibold">
-          弹性计划
-          <span className="ml-2 text-sm font-medium text-[var(--dim)]">
-            参考 180 天 · 不锁天数
-            {data?.startedLocalDate
-              ? ` · 已进行 ${data.currentDay} 天`
-              : " · 未记录起始日"}
-          </span>
-        </p>
-        <span className="shrink-0 text-[13px] text-[var(--dim)]">
-          建议 {PLAN.daily.minutes} 分钟/天
-        </span>
-      </div>
-      {plan.isPending ? (
-        <p className="mt-3 text-sm text-[var(--dim)]">正在读取进度…</p>
-      ) : plan.error || !data ? (
-        <p className="mt-3 text-sm text-[var(--danger)]">
-          进度读取失败：{plan.error?.message ?? "未知错误"}
-          <button
-            type="button"
-            onClick={() => plan.refetch()}
-            className="ml-2 font-semibold underline underline-offset-4"
-          >
-            重试
-          </button>
-        </p>
-      ) : (
-        <PlanTargets data={data} />
-      )}
-      <AlignRow settings={home.settings} />
-    </section>
-  );
-}
-
 type Light = "green" | "yellow" | "red" | "none";
 
 export function weekLight(plan: PlanState): {
@@ -222,7 +120,7 @@ export function weekLight(plan: PlanState): {
       accuracy,
       answered,
       suggestion:
-        `红灯：近 7 天正式抽查通过率 ${accuracy}%（模糊不算通过），负荷超了。建议暂停新词 2–3 天、只保留复习（采纳后新词降到 4/天）。只是建议，不自动改。`,
+        `红灯：近 7 天正式抽查通过率 ${accuracy}%（模糊不算通过），负荷超了。建议暂停新词 2–3 天、只保留复习（采纳后当前课每日量降到 4 条）。只是建议，不自动改。`,
     };
   }
   if (accuracy < 85) {
@@ -230,7 +128,7 @@ export function weekLight(plan: PlanState): {
       light: "yellow",
       accuracy,
       answered,
-      suggestion: `黄灯：近 7 天正式抽查通过率 ${accuracy}%（模糊不算通过）。建议新词减 30%，材料降半级，输出任务不变。只是建议，不自动改。`,
+      suggestion: `黄灯：近 7 天正式抽查通过率 ${accuracy}%（模糊不算通过）。建议当前课每日量减 30%，材料降半级，输出任务不变。只是建议，不自动改。`,
     };
   }
   return {
@@ -248,25 +146,38 @@ const LIGHT_STYLE: Record<Light, { dot: string; label: string }> = {
   none: { dot: "bg-[var(--tertiary)]", label: "数据不足" },
 };
 
-export function WeekReviewPanel({
-  plan,
-  settings,
-}: {
-  plan: PlanState;
-  settings: Settings;
-}) {
+export function WeekReviewPanel({ plan }: { plan: PlanState }) {
   const queryClient = useQueryClient();
   const [notice, setNotice] = useState("");
   const { light, accuracy, answered, suggestion } = weekLight(plan);
   const dueOver = plan.dueTotal > PLAN.dueHalveThreshold;
+  // 调量只认当前课程每日量（设置真值归一），不再写全局每日新词。
+  const coursesQuery = useQuery({
+    queryKey: ["courses", todayLocal()],
+    queryFn: () =>
+      api.listCourses({
+        localDate: todayLocal(),
+        tzOffsetMinutes: tzOffsetMinutes(),
+      }),
+  });
+  const currentCourse = coursesQuery.data?.courses.find(
+    (c) => c.id === coursesQuery.data?.currentCourseId && !c.archived,
+  );
+  const currentDaily = currentCourse?.dailyAmount ?? 0;
   const adopt = useMutation({
-    mutationFn: (dailyNew: number) => api.updateSettings({ dailyNew }),
-    onSuccess: (data) => {
+    mutationFn: (dailyAmount: number) =>
+      api.updateCourse({
+        courseId: currentCourse?.id as string,
+        dailyAmount,
+      }),
+    onSuccess: (_data, dailyAmount) => {
       setNotice(
-        `已采纳：每日新词调为 ${data.settings.dailyNew} 个（学习设置里可随时改回）。`,
+        `已采纳：「${currentCourse?.name}」每日量调为 ${dailyAmount} 条（课程详情里可随时改回）。`,
       );
       queryClient.invalidateQueries({ queryKey: ["home"] });
       queryClient.invalidateQueries({ queryKey: ["course"] });
+      queryClient.invalidateQueries({ queryKey: ["courses"] });
+      queryClient.invalidateQueries({ queryKey: ["course-today"] });
     },
     onError: (e) => setNotice(`调量失败：${e.message}`),
   });
@@ -274,9 +185,9 @@ export function WeekReviewPanel({
     light === "red"
       ? 4
       : light === "yellow"
-        ? Math.max(4, Math.round(settings.dailyNew * 0.7))
+        ? Math.max(4, Math.round(currentDaily * 0.7))
         : dueOver
-          ? Math.max(4, Math.ceil(settings.dailyNew / 2))
+          ? Math.max(4, Math.ceil(currentDaily / 2))
           : null;
   return (
     <section className="rounded-[20px] bg-[var(--surface)] p-5" aria-label="周复盘">
@@ -297,27 +208,27 @@ export function WeekReviewPanel({
           </p>
         </div>
         <div>
-          <p className="text-xl font-bold">{settings.dailyNew}</p>
-          <p className="text-xs text-[var(--dim)]">当前每日新词</p>
+          <p className="text-xl font-bold">{currentDaily}</p>
+          <p className="text-xs text-[var(--dim)]">当前课每日量</p>
         </div>
       </div>
       <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">{suggestion}</p>
       {dueOver && (
         <p className="mt-1.5 text-sm leading-relaxed text-[var(--amber)]" role="status">
-          到期 {plan.dueTotal} 张，建议新词减半先清复习。
+          到期 {plan.dueTotal} 张，建议当前课每日量减半先清复习。
         </p>
       )}
-      {adoptTarget !== null && adoptTarget !== settings.dailyNew && (
+      {adoptTarget !== null && currentCourse && adoptTarget !== currentDaily && (
         <button
           type="button"
           disabled={adopt.isPending}
           onClick={() => adopt.mutate(adoptTarget)}
-          aria-label={`采纳调量建议，每日新词调为${adoptTarget}个`}
+          aria-label={`采纳调量建议，当前课每日量调为${adoptTarget}条`}
           className="mt-3 min-h-11 rounded-[12px] bg-[var(--accent-soft)] px-4 py-2 text-sm font-semibold text-[var(--accent)] disabled:opacity-50"
         >
           {adopt.isPending
             ? "调整中…"
-            : `一键采纳：每日新词 ${settings.dailyNew} → ${adoptTarget}`}
+            : `一键采纳：当前课每日量 ${currentDaily} → ${adoptTarget} 条`}
         </button>
       )}
       {notice && (
@@ -329,8 +240,8 @@ export function WeekReviewPanel({
   );
 }
 
-/** 「我的」里的弹性计划区：起始日可记录/重置、参考量对齐、周复盘。 */
-export function PlanSection({ settings }: { settings: Settings }) {
+/** 弹性计划参考区（统计区折叠内）：起始日可记录/重置、参考节奏、周复盘。不与课程计划并列，每日量以课程为准。 */
+export function PlanSection() {
   const queryClient = useQueryClient();
   const plan = usePlan();
   const data = plan.data;
@@ -399,7 +310,11 @@ export function PlanSection({ settings }: { settings: Settings }) {
             </div>
           </>
         )}
-        <AlignRow settings={settings} />
+        <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
+          参考节奏：新词 {PLAN.daily.newWords} · 词块 {PLAN.daily.chunks} ·
+          句型 {PLAN.daily.patterns} · {PLAN.daily.minutes} 分钟。只是参考，
+          每日量以课程为准，在课程详情改。
+        </p>
         {notice && (
           <p className="mt-2 text-sm text-[var(--green)]" role="status">
             {notice}
@@ -407,7 +322,7 @@ export function PlanSection({ settings }: { settings: Settings }) {
         )}
       </section>
 
-      {data && <WeekReviewPanel plan={data} settings={settings} />}
+      {data && <WeekReviewPanel plan={data} />}
     </div>
   );
 }
@@ -1265,7 +1180,7 @@ export function ModuleLessonView({
                   </button>
                 ))}
                 <p className="w-full text-xs text-[var(--dim)]">
-                  点音素看要领、口型与举一反三；完整网格在内容页「互动音标表」。
+                  点音素看要领、口型与举一反三；完整网格在课程页「知识」区「互动音标表」。
                 </p>
               </div>
             </section>

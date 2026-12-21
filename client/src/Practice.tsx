@@ -1,5 +1,5 @@
 // 专项练习（练习矩阵）：随身听 / 听写 / 对对碰。
-// 三者共用范围（全部/生词本/熟词本/课程/单元）与一本账记账
+// 三者共用范围（默认当前课程，全部/生词本/熟词本只作显式切换）与一本账记账
 // （logQuiz：答错进生词本提前抽查，答对只计数不延长间隔）。
 // 一屏一主任务、能自动前进就不点确认，延续全应用的点击简化原则。
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -31,6 +31,8 @@ import {
 ErrorState,
 Loading,
 NavHeader,
+OptionSheet,
+PickerButton,
 ProgressBar,
 Switch,
 speakSequence,
@@ -104,7 +106,8 @@ function usePracticeLog(onNotice: (text: string) => void) {
   });
 }
 
-/** 范围选择器：与测验中心同一套（全部/生词本/熟词本/课程/单元）。 */
+/** 范围选择器：与测验中心同一套（全部/生词本/熟词本/课程/单元），
+ * 一行轻量文字按钮 + 底部弹层，不用原生下拉。 */
 function ScopeSelect({
   value,
   onChange,
@@ -114,6 +117,7 @@ function ScopeSelect({
   onChange: (scope: QuizScope) => void;
   label?: string;
 }) {
+  const [sheet, setSheet] = useState<"scope" | "unit" | null>(null);
   const coursesQuery = useQuery({
     queryKey: ["courses", todayLocal()],
     queryFn: () =>
@@ -132,54 +136,86 @@ function ScopeSelect({
   });
   const selectValue =
     value.kind === "course" ? `course:${value.courseId}` : value.kind;
+  const scopeName =
+    value.kind === "course"
+      ? (courseOptions.find((c) => c.id === value.courseId)?.name ?? "课程")
+      : value.kind === "newbook"
+        ? "生词本"
+        : value.kind === "knownbook"
+          ? "熟词本"
+          : "全部词库";
+  const unitName =
+    value.kind === "course" && value.unitId
+      ? ((unitsQuery.data?.units ?? []).find((u) => u.id === value.unitId)
+          ?.title ?? "单元")
+      : "全部单元";
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <label className="text-sm font-medium" htmlFor={`scope-${label}`}>
-        {label}
-      </label>
-      <select
-        id={`scope-${label}`}
-        aria-label={label}
-        value={selectValue}
-        onChange={(e) => {
-          const v = e.target.value;
-          if (v.startsWith("course:")) {
-            onChange({ kind: "course", courseId: v.slice(7) });
-          } else {
-            onChange({ kind: v as "all" | "newbook" | "knownbook" });
-          }
-        }}
-        className="min-h-11 min-w-0 flex-1 rounded-[12px] bg-[var(--fill)] px-3 py-2.5 text-[15px] outline-none"
-      >
-        <option value="all">全部词库</option>
-        <option value="newbook">生词本</option>
-        <option value="knownbook">熟词本</option>
-        {courseOptions.map((c) => (
-          <option key={c.id} value={`course:${c.id}`}>
-            课程：{c.name}
-          </option>
-        ))}
-      </select>
+      <span className="text-sm font-medium">{label}</span>
+      <div className="min-w-[160px] flex-1">
+        <PickerButton
+          valueLabel={scopeName}
+          ariaLabel={`${label}：${scopeName}，点按切换`}
+          onClick={() => setSheet("scope")}
+        />
+      </div>
       {value.kind === "course" && (
-        <select
-          aria-label={`${label}单元`}
+        <div className="min-w-[140px] flex-1">
+          <PickerButton
+            valueLabel={unitName}
+            ariaLabel={`${label}单元：${unitName}，点按切换`}
+            onClick={() => setSheet("unit")}
+          />
+        </div>
+      )}
+      {sheet === "scope" && (
+        <OptionSheet
+          title={label}
+          value={selectValue}
+          options={[
+            ...courseOptions.map((c) => ({
+              value: `course:${c.id}`,
+              label: c.name,
+              hint:
+                c.id === coursesQuery.data?.currentCourseId
+                  ? "当前课程"
+                  : "课程",
+            })),
+            { value: "newbook", label: "生词本" },
+            { value: "knownbook", label: "熟词本" },
+            { value: "all", label: "全部词库" },
+          ]}
+          onPick={(v) => {
+            if (v.startsWith("course:")) {
+              onChange({ kind: "course", courseId: v.slice(7) });
+            } else {
+              onChange({ kind: v as "all" | "newbook" | "knownbook" });
+            }
+          }}
+          onClose={() => setSheet(null)}
+        />
+      )}
+      {sheet === "unit" && value.kind === "course" && (
+        <OptionSheet
+          title={`${label}单元`}
           value={value.unitId ?? ""}
-          onChange={(e) =>
+          options={[
+            { value: "", label: "全部单元" },
+            ...(unitsQuery.data?.units ?? []).map((u) => ({
+              value: u.id,
+              label: u.title,
+              hint: `已学 ${u.learned}/${u.total}`,
+            })),
+          ]}
+          onPick={(v) =>
             onChange({
               kind: "course",
               courseId: value.courseId,
-              ...(e.target.value ? { unitId: e.target.value } : {}),
+              ...(v ? { unitId: v } : {}),
             })
           }
-          className="min-h-11 min-w-0 flex-1 rounded-[12px] bg-[var(--fill)] px-3 py-2.5 text-[15px] outline-none"
-        >
-          <option value="">全部单元</option>
-          {(unitsQuery.data?.units ?? []).map((u) => (
-            <option key={u.id} value={u.id}>
-              {u.title}（已学 {u.learned}/{u.total}）
-            </option>
-          ))}
-        </select>
+          onClose={() => setSheet(null)}
+        />
       )}
     </div>
   );
@@ -283,7 +319,7 @@ function ListenPlayer({
 }) {
   const accent = usePrimaryAccent();
   const [scope, setScope] = useState<QuizScope>(
-    initialScope ?? { kind: "newbook" },
+    initialScope ?? { kind: "all" },
   );
   const [prefs, setPrefs] = useState<ListenPrefs>(() =>
     loadPrefs("practice-listen-prefs", LISTEN_DEFAULTS),
@@ -1973,10 +2009,36 @@ export function PracticeSession({
   onExit: () => void;
   onOpenWord: (id: number) => void;
 }) {
+  // 练习统一以课程为准：入口没带范围时默认当前课程，
+  // 不再默认生词本/全部词库（显式切换仍在各练习的范围选择器里）。
+  const coursesQuery = useQuery({
+    queryKey: ["courses", todayLocal()],
+    queryFn: () =>
+      api.listCourses({
+        localDate: todayLocal(),
+        tzOffsetMinutes: tzOffsetMinutes(),
+      }),
+    enabled: !scope,
+  });
+  if (!scope && coursesQuery.isPending) {
+    return (
+      <div className={wrap}>
+        <Loading text="正在打开当前课程…" />
+      </div>
+    );
+  }
+  const currentCourseId = coursesQuery.data?.currentCourseId;
+  const effectiveScope: QuizScope =
+    scope ??
+    (currentCourseId
+      ? { kind: "course", courseId: currentCourseId }
+      : { kind: "all" });
+  const key = `${mode}-${quizScopeKey(effectiveScope)}`;
   if (mode === "listen") {
     return (
       <ListenPlayer
-        initialScope={scope}
+        key={key}
+        initialScope={effectiveScope}
         paused={paused}
         onExit={onExit}
         onOpenWord={onOpenWord}
@@ -1985,8 +2047,20 @@ export function PracticeSession({
   }
   if (mode === "dictation") {
     return (
-      <Dictation initialScope={scope} onExit={onExit} onOpenWord={onOpenWord} />
+      <Dictation
+        key={key}
+        initialScope={effectiveScope}
+        onExit={onExit}
+        onOpenWord={onOpenWord}
+      />
     );
   }
-  return <MatchGame initialScope={scope} onExit={onExit} onOpenWord={onOpenWord} />;
+  return (
+    <MatchGame
+      key={key}
+      initialScope={effectiveScope}
+      onExit={onExit}
+      onOpenWord={onOpenWord}
+    />
+  );
 }

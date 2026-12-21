@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BookOpen, Clock, Download, Flame, History, Layers, Split, Volume2 } from "lucide-react";
+import { ChevronRight, Clock, Download, Flame, GraduationCap, History, Layers, Split, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
 Bar,
@@ -11,7 +11,7 @@ XAxis,
 } from "recharts";
 import { api } from "./api";
 import sourceZipUrl from "./assets/english-learning-app-source.zip";
-import { FinishPlanner, ReviewCalendar } from "./Dashboard";
+import { ReviewCalendar, finishText } from "./Dashboard";
 import { PlanSection } from "./Modules";
 import { useTransientNotice } from "./session";
 import {
@@ -26,22 +26,18 @@ setPhonicsEnabled,
 setPrimaryAccent,
 Switch,
 STATUS_LABELS,
-loadEstimate,
+courseLoadEstimate,
 todayLocal,
 tzOffsetMinutes,
 type Accent,
 type Settings,
 } from "./shared";
 
-const CEFR = ["A1", "A2", "B1", "B2", "C1", "C2"];
-const GOALS = ["未定", "备考", "职场", "口语", "学术"];
-type NumericKey = "dailyNew" | "dailyMinutes" | "reviewCap" | "chunkDaily" | "patternDaily";
+// 每日量只认课程：这里只剩每日分钟预算与单组复习上限两个数字。
+type NumericKey = "dailyMinutes" | "reviewCap";
 const FIELD_RANGES: Record<NumericKey, { min: number; max: number; unit: string }> = {
-  dailyNew: { min: 1, max: 60, unit: "个" },
   dailyMinutes: { min: 5, max: 300, unit: "分钟" },
   reviewCap: { min: 10, max: 400, unit: "个" },
-  chunkDaily: { min: 0, max: 40, unit: "条" },
-  patternDaily: { min: 0, max: 40, unit: "条" },
 };
 
 function StatCell({ label, value, sub }: { label: string; value: string; sub?: string }) {
@@ -69,8 +65,8 @@ const KIND_TEXT: Record<string, string> = {
 
 /**
  * 旧排期透明化：preview first, align only after explicit
- * confirmation, whole batch undoable. 源码下载与 JSON 备份在
- * 学习概览正下方的 SourceAndBackup，不埋在页底。
+ * confirmation, whole batch undoable。在底部「数据与维护」折叠区，
+ * 旧排期为 0 时整块隐藏。
  */
 function LegacyAndExport({ onNotice }: { onNotice: (text: string) => void }) {
   const queryClient = useQueryClient();
@@ -115,8 +111,12 @@ function LegacyAndExport({ onNotice }: { onNotice: (text: string) => void }) {
       month: "numeric",
       day: "numeric",
     });
+  // 旧排期为 0 整块隐藏（刚对齐完可撤销时保留）。
+  if (preview.data && preview.data.total === 0 && alignedLogIds.length === 0) {
+    return null;
+  }
   return (
-    <div className="mt-8 md:mt-0">
+    <div className="mt-4">
       <SectionTitle>旧排期对齐</SectionTitle>
       <div className="space-y-4 rounded-[16px] bg-[var(--surface)] p-4">
         {preview.isPending ? (
@@ -217,8 +217,7 @@ function LegacyAndExport({ onNotice }: { onNotice: (text: string) => void }) {
 }
 
 /**
- * 源码与数据备份：紧贴学习概览下方、设置区顶部，手机首屏或一次
- * 滚动内可见（此前埋在页底统计之后，用户找不到）。源码 ZIP 为
+ * 源码与数据备份：在底部「数据与维护」折叠区。源码 ZIP 为
  * 构建时打包的静态资源；JSON 备份走 exportProgressData。
  */
 function SourceAndBackup({ onNotice }: { onNotice: (text: string) => void }) {
@@ -242,7 +241,7 @@ function SourceAndBackup({ onNotice }: { onNotice: (text: string) => void }) {
     onError: (e) => onNotice(`导出失败：${e.message}`),
   });
   return (
-    <div className="mt-6 md:mt-0">
+    <div>
       <SectionTitle>源码与数据备份</SectionTitle>
       <div className="rounded-[16px] bg-[var(--surface)] p-4">
         <a
@@ -277,11 +276,17 @@ function SourceAndBackup({ onNotice }: { onNotice: (text: string) => void }) {
 }
 
 /**
- * 「我的」只答三件事：怎么设（学习设置）、节奏如何（弹性计划与周复盘）、
- * 学得怎样（统计）。知识专栏、测验、诊断的入口都在「内容」页，
- * 生熟本入口在今日与词库，这里不再重复放。
+ * 「我的」极简：学习设置（每日量只读汇总 + 偏好五项 + 负荷一行）与
+ * 统计在前，弹性计划降为统计区一行参考，源码备份/旧排期/危险区
+ * 收进底部「数据与维护」折叠区。每日量真值在课程，点汇总跳课程详情改。
  */
-export function Me({ settings }: { settings: Settings }) {
+export function Me({
+  settings,
+  onOpenCourse,
+}: {
+  settings: Settings;
+  onOpenCourse: (courseId: string) => void;
+}) {
   const queryClient = useQueryClient();
   const today = todayLocal();
   const stats = useQuery({
@@ -294,26 +299,23 @@ export function Me({ settings }: { settings: Settings }) {
       api.listCourses({ localDate: today, tzOffsetMinutes: tzOffsetMinutes() }),
   });
   const currentCourse = coursesQuery.data?.courses.find(
-    (c) => c.id === coursesQuery.data?.currentCourseId,
+    (c) => c.id === coursesQuery.data?.currentCourseId && !c.archived,
   );
-  // 全局每日新词与当前词课每日量同步，今日页/课程页完成日期同一口径。
-  const syncCourseDaily = useMutation({
-    mutationFn: (args: { courseId: string; dailyAmount: number }) =>
-      api.updateCourse(args),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["courses"] });
-      queryClient.invalidateQueries({ queryKey: ["course-detail"] });
-    },
+  // 与今日页同一口径的本课今日新词/到期，负荷汇总与今日数字一致。
+  const courseToday = useQuery({
+    queryKey: ["course-today", currentCourse?.id ?? "", today],
+    queryFn: () =>
+      api.getCourseToday({
+        courseId: currentCourse?.id as string,
+        localDate: today,
+        tzOffsetMinutes: tzOffsetMinutes(),
+      }),
+    enabled: Boolean(currentCourse?.id),
   });
-  const courseDailyTimer = useRef<number | null>(null);
-
   const [form, setForm] = useState<Settings>(settings);
   const [raw, setRaw] = useState<Record<NumericKey, string>>({
-    dailyNew: String(settings.dailyNew),
     dailyMinutes: String(settings.dailyMinutes),
     reviewCap: String(settings.reviewCap),
-    chunkDaily: String(settings.chunkDaily),
-    patternDaily: String(settings.patternDaily),
   });
   const [notice, setNotice] = useTransientNotice();
   const [confirmReset, setConfirmReset] = useState(false);
@@ -335,31 +337,19 @@ export function Me({ settings }: { settings: Settings }) {
   useEffect(() => {
     setForm((f) => ({ ...f, autoReadEnabled: settings.autoReadEnabled }));
   }, [settings.autoReadEnabled]);
-  // Numeric settings can change outside this form （弹性计划一键对齐）:
-  // sync form + raw inputs when the saved values actually change.
+  // Numeric settings can change outside this form: sync when saved
+  // values actually change.
   useEffect(() => {
     setForm((f) => ({
       ...f,
-      dailyNew: settings.dailyNew,
       dailyMinutes: settings.dailyMinutes,
       reviewCap: settings.reviewCap,
-      chunkDaily: settings.chunkDaily,
-      patternDaily: settings.patternDaily,
     }));
     setRaw({
-      dailyNew: String(settings.dailyNew),
       dailyMinutes: String(settings.dailyMinutes),
       reviewCap: String(settings.reviewCap),
-      chunkDaily: String(settings.chunkDaily),
-      patternDaily: String(settings.patternDaily),
     });
-  }, [
-    settings.dailyNew,
-    settings.dailyMinutes,
-    settings.reviewCap,
-    settings.chunkDaily,
-    settings.patternDaily,
-  ]);
+  }, [settings.dailyMinutes, settings.reviewCap]);
 
   // Every setting saves itself: switches/segments immediately, numeric
   // fields debounced after typing/stepping. No 保存 button anywhere.
@@ -368,7 +358,7 @@ export function Me({ settings }: { settings: Settings }) {
     mutationFn: (args: Parameters<typeof api.updateSettings>[0]) =>
       api.updateSettings(args),
     onSuccess: () => {
-      setNotice("设置已自动保存，新词队列会按新参数排。");
+      setNotice("设置已自动保存。");
       queryClient.invalidateQueries({ queryKey: ["home"] });
     },
     onError: (e) => setNotice(`保存失败：${e.message}`),
@@ -522,9 +512,15 @@ export function Me({ settings }: { settings: Settings }) {
   };
   const numericKeys = Object.keys(FIELD_RANGES) as NumericKey[];
   const hasFieldErrors = numericKeys.some((key) => fieldError(key));
-  const dueToday = stats.data?.forecast7[0]?.due ?? 0;
-  const load = loadEstimate(form, dueToday);
-  const suggestedNew = load.suggestedNew;
+  const todayNew =
+    courseToday.data?.todayNew ?? currentCourse?.dailyAmount ?? 0;
+  const dueToday = courseToday.data?.due ?? currentCourse?.due ?? 0;
+  const load = courseLoadEstimate(form, {
+    currentId: currentCourse?.id ?? null,
+    currentTodayNew: todayNew,
+    due: dueToday,
+    courses: coursesQuery.data?.courses ?? [],
+  });
   const numberField = (
     label: string,
     key: NumericKey,
@@ -665,88 +661,58 @@ export function Me({ settings }: { settings: Settings }) {
         </div>
       )}
 
-      <div className="md:col-span-2">
-        <SourceAndBackup onNotice={setNotice} />
-      </div>
-
       <div className="mt-8 md:mt-0">
         <SectionTitle>学习设置</SectionTitle>
         <div className="overflow-hidden rounded-[16px] bg-[var(--surface)]">
-          {numberField("每日新词", "dailyNew", "", <BookOpen size={17} />, "bg-[#007aff]")}
-          <div className="px-4 pb-3 pl-[58px]">
-            {currentCourse ? (
-              <>
-                <p className="mb-1 text-[13px] text-[var(--dim)]">
-                  「{currentCourse.name}」完成推算
-                </p>
-                <FinishPlanner
-                  remaining={currentCourse.remaining}
-                  daily={form.dailyNew}
-                  minDaily={1}
-                  maxDaily={60}
-                  unitLabel="个"
-                  onDailyChange={(daily) => {
-                    setForm((f) => ({ ...f, dailyNew: daily }));
-                    setRaw((r) => ({ ...r, dailyNew: String(daily) }));
-                    saveNumericSoon("dailyNew", daily);
-                    if (
-                      currentCourse.kinds.chunk + currentCourse.kinds.pattern ===
-                      0
-                    ) {
-                      if (courseDailyTimer.current)
-                        window.clearTimeout(courseDailyTimer.current);
-                      const courseId = currentCourse.id;
-                      courseDailyTimer.current = window.setTimeout(() => {
-                        syncCourseDaily.mutate({
-                          courseId,
-                          dailyAmount: daily,
-                        });
-                      }, 700);
-                    }
-                  }}
-                />
-              </>
-            ) : (
-              <p className="text-[13px] text-[var(--dim)]">
-                读取中…
-              </p>
+          {/* 每日量只读汇总：真值在课程，点按跳课程详情改 */}
+          <button
+            type="button"
+            disabled={!currentCourse}
+            onClick={() => currentCourse && onOpenCourse(currentCourse.id)}
+            aria-label={
+              currentCourse
+                ? `当前课程 ${currentCourse.name} 每日 ${currentCourse.dailyAmount} 条，在学合计 ${load.activeDailyTotal} 条每天，负荷约 ${load.estimatedMinutes} 分钟。点按到课程详情调整每日量`
+                : "暂无当前课程"
+            }
+            className="flex min-h-[64px] w-full items-center gap-3 px-4 py-3 text-left disabled:opacity-60"
+          >
+            <span
+              className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[8px] bg-[#007aff] text-white"
+              aria-hidden="true"
+            >
+              <GraduationCap size={17} />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-[17px] leading-snug">
+                {currentCourse
+                  ? `「${currentCourse.name}」每日 ${currentCourse.dailyAmount} 条`
+                  : coursesQuery.isPending
+                    ? "读取课程中…"
+                    : "暂无当前课程"}
+              </span>
+              <span className="block text-[13px] leading-snug text-[var(--dim)]">
+                在学合计 {load.activeDailyTotal} 条/天 · 负荷约{" "}
+                {load.estimatedMinutes}/{form.dailyMinutes} 分钟
+              </span>
+            </span>
+            <ChevronRight size={17} className="shrink-0 text-[var(--tertiary)]" />
+          </button>
+          <p className="px-4 pb-3 pl-[58px] text-[13px] leading-relaxed text-[var(--dim)]">
+            算法：本课今日新词 {todayNew} + 其他在学 {load.otherDaily} 条 +
+            本课到期 {dueToday}，按深度系数估算。每日量在课程详情改。
+            {load.overloaded && (
+              <span className="font-medium text-[var(--amber)]">
+                {" "}
+                已超预算，可调低每日量或移出在学。
+              </span>
             )}
-          </div>
+          </p>
           <div className="hairline-t ml-[58px]" aria-hidden="true" />
-          {numberField("每日分钟", "dailyMinutes", `建议新词约 ${suggestedNew} 个`, <Clock size={17} />, "bg-[#ff9500]")}
+          {numberField("每日分钟", "dailyMinutes", "负荷预算", <Clock size={17} />, "bg-[#ff9500]")}
           <div className="hairline-t ml-[58px]" aria-hidden="true" />
-          {numberField("每组复习数", "reviewCap", "下一组生效", <History size={17} />, "bg-[#34c759]")}
-          <div className="hairline-t ml-[58px]" aria-hidden="true" />
-          {numberField("每日词块", "chunkDaily", "0 = 只练到期", <Layers size={17} />, "bg-[#af52de]")}
-          <div className="hairline-t ml-[58px]" aria-hidden="true" />
-          {numberField("每日句型", "patternDaily", "0 = 只练到期", <Split size={17} />, "bg-[#ff2d55]")}
+          {numberField("单组复习上限", "reviewCap", "下一组生效", <History size={17} />, "bg-[#34c759]")}
         </div>
         <div className="mt-4 space-y-5 rounded-[16px] bg-[var(--surface)] p-4">
-          <div className="text-[13px] leading-relaxed text-[var(--dim)]">
-            <p>
-              负荷约 {load.estimatedMinutes} 分钟/天 · 每日设定 {form.dailyMinutes} 分钟
-            </p>
-            {(load.overloaded || load.underloaded) && (
-              <p className="mt-1.5 rounded-[12px] bg-[var(--amber-soft)] px-3 py-2 font-medium text-[var(--amber)]">
-                {load.overloaded
-                  ? `超过设定，建议新词约 ${suggestedNew} 个`
-                  : `低于设定，新词可提到约 ${suggestedNew} 个`}
-              </p>
-            )}
-            {form.dailyNew !== suggestedNew && (
-              <button
-                type="button"
-                onClick={() => {
-                  setForm((f) => ({ ...f, dailyNew: suggestedNew }));
-                  setRaw((r) => ({ ...r, dailyNew: String(suggestedNew) }));
-                  instantSave.mutate({ dailyNew: suggestedNew });
-                }}
-                className="mt-1 min-h-11 text-[15px] font-medium text-[var(--accent)]"
-              >
-                设为建议值 {suggestedNew} ›
-              </button>
-            )}
-          </div>
           <div>
             <p className="flex items-center gap-2 text-[15px] font-medium">
               <span
@@ -891,52 +857,10 @@ export function Me({ settings }: { settings: Settings }) {
               onChange={chooseAutoRead}
             />
           </div>
-          <div>
-            <p className="text-[15px] font-medium">起始层</p>
-            <div className="mt-2 grid grid-cols-6 gap-[2px] rounded-[10px] bg-[var(--fill)] p-[2px]">
-              {CEFR.map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  aria-pressed={form.startCefr === c}
-                  onClick={() => {
-                    setForm((f) => ({ ...f, startCefr: c }));
-                    instantSave.mutate({ startCefr: c as "A1" });
-                  }}
-                  className={`min-h-11 rounded-[8px] px-1 py-1.5 text-sm ${
-                    form.startCefr === c
-                      ? "bg-[var(--segmented-selected)] font-semibold shadow-[0_3px_8px_rgba(0,0,0,0.12),0_1px_1px_rgba(0,0,0,0.04)]"
-                      : "text-[var(--dim)]"
-                  }`}
-                >
-                  {c}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div>
-            <p className="text-[15px] font-medium">目标画像</p>
-            <div className="mt-2 grid grid-cols-5 gap-[2px] rounded-[10px] bg-[var(--fill)] p-[2px]">
-              {GOALS.map((g) => (
-                <button
-                  key={g}
-                  type="button"
-                  aria-pressed={form.goalProfile === g}
-                  onClick={() => {
-                    setForm((f) => ({ ...f, goalProfile: g }));
-                    instantSave.mutate({ goalProfile: g as "未定" });
-                  }}
-                  className={`min-h-11 rounded-[8px] px-1 py-1.5 text-sm ${
-                    form.goalProfile === g
-                      ? "bg-[var(--segmented-selected)] font-semibold shadow-[0_3px_8px_rgba(0,0,0,0.12),0_1px_1px_rgba(0,0,0,0.04)]"
-                      : "text-[var(--dim)]"
-                  }`}
-                >
-                  {g}
-                </button>
-              ))}
-            </div>
-          </div>
+          <p className="text-[13px] leading-relaxed text-[var(--dim)]">
+            起始层 {settings.startCefr} · 目标画像 {settings.goalProfile}
+            <span className="ml-1.5">随所选课程同步</span>
+          </p>
           <p className="text-center text-sm text-[var(--dim)]" aria-live="polite">
             {hasFieldErrors
               ? "标红设置超出范围"
@@ -947,10 +871,22 @@ export function Me({ settings }: { settings: Settings }) {
         </div>
       </div>
 
-      <div className="mt-8 md:mt-0">
-        <SectionTitle>弹性计划与周复盘</SectionTitle>
-        <PlanSection settings={settings} />
-      </div>
+      <details className="mt-8 rounded-[16px] bg-[var(--surface)] px-4 py-1 md:mt-0">
+        <summary
+          className="min-h-11 cursor-pointer py-2.5 text-[15px] font-semibold"
+          aria-label="展开弹性计划与周复盘参考"
+        >
+          弹性计划与周复盘
+          <span className="ml-2 text-[13px] font-normal text-[var(--dim)]">
+            180 天参考
+            {currentCourse &&
+              ` · 当前课${finishText(currentCourse.remaining, currentCourse.dailyAmount)}`}
+          </span>
+        </summary>
+        <div className="pb-4">
+          <PlanSection />
+        </div>
+      </details>
 
       {stats.data && (
         <>
@@ -1061,9 +997,20 @@ export function Me({ settings }: { settings: Settings }) {
         </>
       )}
 
-      <LegacyAndExport onNotice={setNotice} />
-
-      <div className="mt-8 rounded-[16px] bg-[var(--surface)] p-4 md:mt-0">
+      <details className="mt-8 rounded-[16px] bg-[var(--surface)] px-4 py-1 md:col-span-2 md:mt-0">
+        <summary
+          className="min-h-11 cursor-pointer py-2.5 text-[15px] font-semibold"
+          aria-label="展开数据与维护"
+        >
+          数据与维护
+          <span className="ml-2 text-[13px] font-normal text-[var(--dim)]">
+            源码 · 备份 · 清空
+          </span>
+        </summary>
+        <div className="pb-4">
+          <SourceAndBackup onNotice={setNotice} />
+          <LegacyAndExport onNotice={setNotice} />
+      <div className="mt-4 rounded-[16px] bg-[var(--fill)] p-4">
         <p className="flex items-center gap-1.5 font-semibold">
           <Flame size={16} className="text-[var(--danger-fill)]" fill="currentColor" /> 危险区
         </p>
@@ -1098,6 +1045,8 @@ export function Me({ settings }: { settings: Settings }) {
           </div>
         )}
       </div>
+        </div>
+      </details>
       </div>
     </div>
   );

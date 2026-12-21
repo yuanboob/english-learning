@@ -210,6 +210,30 @@ async function gradeItemCore(
 }
 
 
+
+/**
+ * 起始层/目标画像随选课同步：选 CEFR 课同步 startCefr，选目标课
+ * 同步 goalProfile。「我的」只读展示，不再有第二套开关。
+ */
+function profileSyncForCourse(courseId: string): {
+  startCefr?: string;
+  goalProfile?: string;
+} {
+  if (courseId.startsWith("cefr-")) {
+    const level = courseId.slice(5);
+    if ((CEFR_LEVELS as readonly string[]).includes(level)) {
+      return { startCefr: level };
+    }
+  }
+  if (courseId.startsWith("goal-")) {
+    const goal = courseId.slice(5);
+    if (["备考", "职场", "口语", "学术"].includes(goal)) {
+      return { goalProfile: goal };
+    }
+  }
+  return {};
+}
+
 const courseOutShape = z.object({
   id: z.string(),
   name: z.string(),
@@ -560,7 +584,7 @@ export const Actions = {
 
   updateSettings: defineAction({
     description:
-      "更新学习设置：每日新词数、每日分钟、每组复习数（复习上限，单次复习取到期词的上限，改后下一组立即生效）、每日词块数、每日句型数、起始 CEFR 层、目标画像、主攻口音（en-GB 英音 / en-US 美音）、自然拼读拆分开关、五步闭环学习强度（auto 按深度或固定 D1/D2/D3）读步开关与学步自动朗读开关（默认开）。",
+      "更新学习设置：每日分钟预算、单组复习上限（一次复习组取到期项的上限，默认 40，改后下一组立即生效）、主攻口音（en-GB 英音 / en-US 美音）、自然拼读拆分开关、五步闭环学习强度（auto 按深度或固定 D1/D2/D3）、读步开关与学步自动朗读开关（默认开）。每日量只认课程（改课程 dailyAmount），dailyNew/chunkDaily/patternDaily 为旧字段仅兼容旧备份导入；起始层/目标画像随选 CEFR/目标课自动同步。",
     request: z.object({
       dailyNew: z.number().int().min(1).max(60).optional(),
       dailyMinutes: z.number().int().min(5).max(300).optional(),
@@ -2446,7 +2470,7 @@ export const Actions = {
 
   submitChunkDiagnostic: defineAction({
     description:
-      "保存词块 pattern 自检（30 条）结果并给出每日词块建议；还不能造句且未练过的词块进生词本（模糊，3–5 天）优先排进词块队列，已练过的不覆盖。",
+      "保存词块 pattern 自检（30 条）结果并给出词块课每日量建议（currentChunkDaily 为词块课当前每日量）；还不能造句且未练过的词块进生词本（模糊，3–5 天）优先排进词块队列，已练过的不覆盖。",
     request: z.object({
       answers: z
         .array(z.object({ chunkId: z.string().min(1).max(80), can: z.boolean() }))
@@ -2463,7 +2487,8 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const settings = await loadSettings(ctx);
+      // 当前每日量只认词块课，不再读旧全局 chunkDaily。
+      const chunkCourse = await getCourseRow(ctx, "builtin-chunks");
       const { chunkById } = await dataset();
       const valid = args.answers.filter((a) => chunkById.has(a.chunkId));
       const can = valid.filter((a) => a.can).length;
@@ -2537,7 +2562,7 @@ export const Actions = {
         can,
         total,
         suggestedChunkDaily,
-        currentChunkDaily: settings.chunkDaily,
+        currentChunkDaily: chunkCourse.dailyAmount,
         markedNew,
       };
     },
@@ -4957,9 +4982,10 @@ export const Actions = {
 
   getDueDay: defineAction({
     description:
-      "复习日历某一天的到期清单与练习队列：今天含逾期、未来某天只含当天到期（与今日到期/forecast30 同一判定，词/词块/句型三类）；items 为分组清单（上限 120 条，truncated 明示），queue 为五步练习卡（上限 80 条，今天走正式复习、未来为提前练习，结算重排下次抽查、不算正式抽查）。",
+      "复习日历某一天的到期清单与练习队列：今天含逾期、未来某天只含当天到期（与今日到期/forecast30 同一判定）；传 courseId 时只看该课程引用内的到期项（今日页日历口径随当前课程），不传为全局。items 为分组清单（上限 120 条，truncated 明示），queue 为五步练习卡（上限 80 条，今天走正式复习、未来为提前练习，结算重排下次抽查、不算正式抽查）。",
     request: z.object({
       date: localDate,
+      courseId: z.string().min(1).max(80).optional(),
       localDate,
       tzOffsetMinutes,
     }),
@@ -4970,6 +4996,7 @@ export const Actions = {
         words: z.number(),
         chunks: z.number(),
         patterns: z.number(),
+        custom: z.number(),
         total: z.number(),
       }),
       truncated: z.boolean(),
@@ -5020,18 +5047,37 @@ export const Actions = {
           .slice(0, 10);
         return isToday ? dueLocalDate <= args.localDate : dueLocalDate === args.date;
       };
-      type Ref = { kind: "word" | "chunk" | "pattern"; itemId: string };
-      const refs: Ref[] = [
-        ...[...maps.word.entries()]
-          .filter(([, row]) => inBucket(row))
-          .map(([id]): Ref => ({ kind: "word", itemId: String(id) })),
-        ...[...maps.chunk.entries()]
-          .filter(([, row]) => inBucket(row))
-          .map(([id]): Ref => ({ kind: "chunk", itemId: id })),
-        ...[...maps.pattern.entries()]
-          .filter(([, row]) => inBucket(row))
-          .map(([id]): Ref => ({ kind: "pattern", itemId: id })),
-      ];
+      type Ref = { kind: "word" | "chunk" | "pattern" | "custom"; itemId: string };
+      let refs: Ref[];
+      if (args.courseId) {
+        // 课程口径：只取本课引用内的到期项，与今日任务/日历同一范围。
+        const course = await getCourseRow(ctx, args.courseId);
+        const courseRefList = await courseRefs(ctx, course);
+        const seen = new Set<string>();
+        refs = [];
+        for (const ref of courseRefList) {
+          const key = `${ref.kind}:${ref.itemId}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const row = progressOf(ref, maps);
+          if (row && inBucket(row)) refs.push({ kind: ref.kind, itemId: ref.itemId });
+        }
+      } else {
+        refs = [
+          ...[...maps.word.entries()]
+            .filter(([, row]) => inBucket(row))
+            .map(([id]): Ref => ({ kind: "word", itemId: String(id) })),
+          ...[...maps.chunk.entries()]
+            .filter(([, row]) => inBucket(row))
+            .map(([id]): Ref => ({ kind: "chunk", itemId: id })),
+          ...[...maps.pattern.entries()]
+            .filter(([, row]) => inBucket(row))
+            .map(([id]): Ref => ({ kind: "pattern", itemId: id })),
+          ...[...maps.custom.entries()]
+            .filter(([, row]) => inBucket(row))
+            .map(([id]): Ref => ({ kind: "custom", itemId: id })),
+        ];
+      }
       const progOf = (ref: Ref) => progressOf(ref, maps);
       // 与复习队列同序：生词本优先，再按到期时间。
       refs.sort(
@@ -5045,6 +5091,7 @@ export const Actions = {
         words: refs.filter((r) => r.kind === "word").length,
         chunks: refs.filter((r) => r.kind === "chunk").length,
         patterns: refs.filter((r) => r.kind === "pattern").length,
+        custom: refs.filter((r) => r.kind === "custom").length,
         total: refs.length,
       };
       const items = [];
@@ -5299,7 +5346,7 @@ export const Actions = {
 
   updateCourse: defineAction({
     description:
-      "更新课程设置：名称/每日量/学习模式（sync 按单元同步推进、quota 按每日量队列推进）/封面/归档/在学标记。内置课不可改名。",
+      "更新课程设置：名称/每日量（每日量真值在此）/学习模式（sync 按单元同步推进、quota 按每日量队列推进）/封面颜色与图标/归档/在学标记。加入在学 CEFR/目标课时自动同步起始层/目标画像。内置课不可改名。",
     request: z.object({
       courseId: z.string().min(1).max(80),
       name: z.string().trim().min(1).max(60).optional(),
@@ -5315,6 +5362,17 @@ export const Actions = {
       const course = await getCourseRow(ctx, args.courseId);
       const db = ctx.db<typeof schema>();
       const { courseId, archived, active, name, ...rest } = args;
+      // 加入在学 CEFR/目标课时同步起始层/目标画像（只读展示的真值）。
+      if (active === true) {
+        const sync = profileSyncForCourse(courseId);
+        if (sync.startCefr || sync.goalProfile) {
+          await loadSettings(ctx);
+          await db
+            .update(schema.settings)
+            .set({ ...sync, updatedAt: new Date() })
+            .where(eq(schema.settings.id, 1));
+        }
+      }
       await db
         .update(schema.courses)
         .set({
@@ -5386,7 +5444,7 @@ export const Actions = {
   }),
 
   setCurrentCourse: defineAction({
-    description: "切换当前课程（今日页顶部课程卡）；传 null 回到默认内置队列课。",
+    description: "切换当前课程（今日主课，今日页顶部课程卡）；选 CEFR 课同步起始层、选目标课同步目标画像，并自动加入在学、取消归档；传 null 回到默认内置队列课。",
     request: z.object({ courseId: z.string().max(80).nullable() }),
     response: z.object({ currentCourseId: z.string() }),
     async handler(ctx, args) {
@@ -5395,7 +5453,12 @@ export const Actions = {
       await loadSettings(ctx);
       await db
         .update(schema.settings)
-        .set({ currentCourseId: args.courseId, updatedAt: new Date() })
+        .set({
+          currentCourseId: args.courseId,
+          // 选 CEFR/目标课为当前课时同步起始层/目标画像。
+          ...(args.courseId ? profileSyncForCourse(args.courseId) : {}),
+          updatedAt: new Date(),
+        })
         .where(eq(schema.settings.id, 1));
       if (args.courseId) {
         await db
@@ -5481,9 +5544,18 @@ export const Actions = {
         fresh = fresh.filter((r) => r.unitId === currentUnit);
       }
       const freshLimit = args.limit ?? course.dailyAmount;
+      // 单组复习上限（默认 40）：一组队列里到期项（全局+本课）封顶，
+      // 超出的到期项留到下一组，不再一组塞满。
+      const settings = await loadSettings(ctx);
+      const dueBudget = Math.max(1, settings.reviewCap);
+      const globalPicked = globalDue.slice(0, dueBudget);
+      const courseDuePicked = dueRefs.slice(
+        0,
+        Math.max(0, dueBudget - globalPicked.length),
+      );
       const picked = [
-        ...globalDue.slice(0, 80).map((r) => ({ ref: r, isNew: false })),
-        ...dueRefs.map((r) => ({ ref: r, isNew: false })),
+        ...globalPicked.map((r) => ({ ref: r, isNew: false })),
+        ...courseDuePicked.map((r) => ({ ref: r, isNew: false })),
         ...fresh.slice(0, freshLimit).map((r) => ({ ref: r, isNew: true })),
       ];
       const sentenceRows = await db.select().from(schema.userSentences);
@@ -5534,6 +5606,223 @@ export const Actions = {
         dueGlobal,
         items,
       };
+    },
+  }),
+
+
+  getCourseToday: defineAction({
+    description:
+      "今日页课程口径：当前课程今日新词数（与课程队列同一取法：sync 只看当前单元、每日量封顶）、本课到期数、今日已学（本课条目今日五步结算去重，不含测验/手动）、本课未来 30 天到期预测。词库是底座、练习以课程为准，今日数字全部只算本课引用与全局进度的交集。",
+    request: z.object({
+      courseId: z.string().min(1).max(80),
+      localDate,
+      tzOffsetMinutes,
+    }),
+    response: z.object({
+      courseId: z.string(),
+      courseName: z.string(),
+      todayNew: z.number(),
+      due: z.number(),
+      todayLearned: z.number(),
+      forecast30: z.array(
+        z.object({
+          date: z.string(),
+          due: z.number(),
+          words: z.number(),
+          chunks: z.number(),
+          patterns: z.number(),
+          custom: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const course = await getCourseRow(ctx, args.courseId);
+      const refs = await courseRefs(ctx, course);
+      const maps = await loadProgressMaps(ctx);
+      const dueBefore = dueBeforeFor(args.localDate, args.tzOffsetMinutes);
+      const summary = summarizeRefs(refs, maps, course.dailyAmount, args.localDate, dueBefore);
+      // 今日新词与 getCourseQueue 同一取法，保证任务行数字与点开的队列一致。
+      let fresh = refs.filter((r) => {
+        const p = progressOf(r, maps);
+        return !p || (p.reps === 0 && p.familiarity !== "known");
+      });
+      if (course.mode === "sync" && fresh.length > 0) {
+        const currentUnit = fresh[0]?.unitId;
+        fresh = fresh.filter((r) => r.unitId === currentUnit);
+      }
+      const todayNew = Math.min(course.dailyAmount, fresh.length);
+      // 今日已学：本课条目今日五步结算（首学/复习/课程/词块/句型）去重。
+      const inCourse = new Set(refs.map((r) => `${r.kind}:${r.itemId}`));
+      const db = ctx.db<typeof schema>();
+      const logs = await db
+        .select()
+        .from(schema.reviewLog)
+        .where(eq(schema.reviewLog.localDate, args.localDate));
+      const learnedToday = new Set<string>();
+      for (const log of logs) {
+        if (!["learn", "course", "review", "chunk", "pattern"].includes(log.mode)) continue;
+        const key = `${log.kind}:${log.itemId}`;
+        if (inCourse.has(key)) learnedToday.add(key);
+      }
+      // 本课 30 天到期预测（今天含逾期，与 getDueDay courseId 同一判定）。
+      const tz = args.tzOffsetMinutes ?? 0;
+      const seen = new Set<string>();
+      const dueRows: { kind: string; dueLocalDate: string }[] = [];
+      for (const ref of refs) {
+        const key = `${ref.kind}:${ref.itemId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const row = progressOf(ref, maps);
+        if (!row || !isScheduled(row) || !row.dueAt) continue;
+        dueRows.push({
+          kind: ref.kind,
+          dueLocalDate: new Date(row.dueAt.getTime() - tz * 60000)
+            .toISOString()
+            .slice(0, 10),
+        });
+      }
+      const forecast30 = Array.from({ length: 30 }, (_, i) => {
+        const date = shiftDate(args.localDate, i);
+        const inDay = dueRows.filter((r) =>
+          i === 0 ? r.dueLocalDate <= date : r.dueLocalDate === date,
+        );
+        return {
+          date,
+          due: inDay.length,
+          words: inDay.filter((r) => r.kind === "word").length,
+          chunks: inDay.filter((r) => r.kind === "chunk").length,
+          patterns: inDay.filter((r) => r.kind === "pattern").length,
+          custom: inDay.filter((r) => r.kind === "custom").length,
+        };
+      });
+      return {
+        courseId: course.id,
+        courseName: course.name,
+        todayNew,
+        due: summary.due,
+        todayLearned: learnedToday.size,
+        forecast30,
+      };
+    },
+  }),
+
+  createCustomCourse: defineAction({
+    description:
+      "新建一门我的课程（可同时把词库详情里的一条加入）：只写课程与引用，不动全局进度。词库详情「加入课程」无现成课程时用。",
+    request: z.object({
+      name: z.string().trim().min(1).max(60),
+      item: z
+        .object({
+          kind: z.enum(["word", "chunk", "pattern", "custom"]),
+          itemId: z.string().min(1).max(80),
+        })
+        .optional(),
+    }),
+    response: z.object({ courseId: z.string(), added: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      const courseId = `course-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const rows = await db.select().from(schema.courses);
+      await db.insert(schema.courses).values({
+        id: courseId,
+        name: args.name,
+        type: "custom",
+        builtinKey: null,
+        coverColor: "blue",
+        coverIcon: "book",
+        dailyAmount: 12,
+        mode: "quota",
+        sortOrder: rows.length + 100,
+        archived: 0,
+        active: 1,
+        createdAt: now,
+        updatedAt: now,
+      });
+      let added = false;
+      if (args.item) {
+        const unitId = `${courseId}-unit-1`;
+        await db.insert(schema.courseUnits).values({
+          id: unitId,
+          courseId,
+          title: "未分组",
+          sortOrder: 0,
+        });
+        await db.insert(schema.courseItems).values({
+          courseId,
+          unitId,
+          kind: args.item.kind,
+          itemId: args.item.itemId,
+          sortOrder: 0,
+        });
+        added = true;
+      }
+      ctx.invalidateQueries();
+      return { courseId, added };
+    },
+  }),
+
+  addItemToCourse: defineAction({
+    description:
+      "把词库里的一条（单词/词块/句型/自定义）加入一门我的课程：只加引用、去重，不复制词条与进度；内置课程按规则生成不可手动加入。词库详情「加入课程」用。",
+    request: z.object({
+      courseId: z.string().min(1).max(80),
+      kind: z.enum(["word", "chunk", "pattern", "custom"]),
+      itemId: z.string().min(1).max(80),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      alreadyIn: z.boolean(),
+      courseName: z.string(),
+    }),
+    async handler(ctx, args) {
+      const course = await getCourseRow(ctx, args.courseId);
+      if (course.type !== "custom") {
+        throw new Error("内置课程按规则生成，请加入我的课程");
+      }
+      // 校验条目真实存在于底座，避免悬空引用。
+      const { wordById, chunkById, patternById } = await dataset();
+      const db = ctx.db<typeof schema>();
+      const exists =
+        args.kind === "word"
+          ? wordById.has(Number(args.itemId))
+          : args.kind === "chunk"
+            ? chunkById.has(args.itemId)
+            : args.kind === "pattern"
+              ? patternById.has(args.itemId)
+              : (await db.select().from(schema.customItems).where(eq(schema.customItems.id, args.itemId))).length > 0;
+      if (!exists) throw new Error("词库中没有这一条");
+      const items = await db
+        .select()
+        .from(schema.courseItems)
+        .where(eq(schema.courseItems.courseId, course.id));
+      if (items.some((i) => i.kind === args.kind && i.itemId === args.itemId)) {
+        return { ok: true, alreadyIn: true, courseName: course.name };
+      }
+      const units = await db
+        .select()
+        .from(schema.courseUnits)
+        .where(eq(schema.courseUnits.courseId, course.id))
+        .orderBy(asc(schema.courseUnits.sortOrder));
+      let unitId = units[units.length - 1]?.id;
+      if (!unitId) {
+        unitId = `${course.id}-unit-${Date.now().toString(36)}`;
+        await db.insert(schema.courseUnits).values({
+          id: unitId,
+          courseId: course.id,
+          title: "未分组",
+          sortOrder: 0,
+        });
+      }
+      await db.insert(schema.courseItems).values({
+        courseId: course.id,
+        unitId,
+        kind: args.kind,
+        itemId: args.itemId,
+        sortOrder: items.length,
+      });
+      ctx.invalidateQueries();
+      return { ok: true, alreadyIn: false, courseName: course.name };
     },
   }),
 

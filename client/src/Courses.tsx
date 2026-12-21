@@ -24,7 +24,7 @@ Trash2,
 Undo2,
 Upload,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
@@ -44,6 +44,8 @@ EmptyState,
 ErrorState,
 Loading,
 NavHeader,
+OptionSheet,
+PickerButton,
 ProgressBar,
 SectionTitle,
 todayLocal,
@@ -78,6 +80,64 @@ const ICONS: Record<string, typeof BookOpen> = {
   graduation: GraduationCap,
 };
 const ICON_OPTIONS = Object.keys(ICONS);
+const COLOR_LABELS: Record<string, string> = {
+  blue: "蓝色",
+  green: "绿色",
+  teal: "青色",
+  indigo: "靛蓝",
+  purple: "紫色",
+  pink: "粉色",
+  orange: "橙色",
+  red: "红色",
+};
+const ICON_LABELS: Record<string, string> = {
+  book: "书本",
+  compass: "指南针",
+  layers: "分层",
+  target: "目标",
+  blocks: "积木",
+  link: "链接",
+  braces: "括号",
+  graduation: "毕业帽",
+};
+
+/** 课程设置/导入向导的轻量选择：文字按钮 + 底部弹层，无原生下拉。 */
+function SheetPicker({
+  label,
+  value,
+  options,
+  onPick,
+  ariaLabel,
+}: {
+  label: string;
+  value: string;
+  options: { value: string; label: string; hint?: string }[];
+  onPick: (value: string) => void;
+  ariaLabel?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const valueLabel =
+    options.find((o) => o.value === value)?.label ?? value;
+  return (
+    <div className="block text-sm font-medium">
+      <span className="mb-1 block">{label}</span>
+      <PickerButton
+        valueLabel={valueLabel}
+        ariaLabel={ariaLabel ?? `${label}：${valueLabel}，点按切换`}
+        onClick={() => setOpen(true)}
+      />
+      {open && (
+        <OptionSheet
+          title={ariaLabel ?? label}
+          value={value}
+          options={options}
+          onPick={onPick}
+          onClose={() => setOpen(false)}
+        />
+      )}
+    </div>
+  );
+}
 
 function Cover({ course, size = 52 }: { course: Course; size?: number }) {
   const Icon = ICONS[course.coverIcon] ?? BookOpen;
@@ -166,11 +226,30 @@ const BUILTIN_TABS = [
   { key: "chunk", label: "词块句型", groups: ["词块与句型"] },
 ] as const;
 
+/** 课程页三段：课程（货架+诊断）/ 练习（测验+专项）/ 知识（专栏+音标表）。
+ *  当前课程卡常驻顶部为一屏主任务，分段在其下切换，每段滚动都短。 */
+export type CoursesSegment = "shelf" | "practice" | "knowledge";
+const COURSES_SEGMENTS: { key: CoursesSegment; label: string }[] = [
+  { key: "shelf", label: "课程" },
+  { key: "practice", label: "练习" },
+  { key: "knowledge", label: "知识" },
+];
+
 export function CourseShelf({
+  segment,
+  onSegmentChange,
+  practiceArea,
+  knowledgeArea,
+  diagnosticEntry,
   onOpenCourse,
   onStartCourse,
   onImport,
 }: {
+  segment: CoursesSegment;
+  onSegmentChange: (segment: CoursesSegment) => void;
+  practiceArea: ReactNode;
+  knowledgeArea: ReactNode;
+  diagnosticEntry: ReactNode;
   onOpenCourse: (courseId: string) => void;
   onStartCourse: (courseId: string) => void;
   onImport: () => void;
@@ -348,6 +427,9 @@ export function CourseShelf({
           <span className="min-w-0 flex-1">
             <span className="flex items-center gap-1.5 font-semibold">
               <span className="truncate">{course.name}</span>
+              {course.active && !course.archived && (
+                <Badge tone="accent">在学</Badge>
+              )}
               {course.archived && <Badge>已归档</Badge>}
             </span>
             <span className="mt-1.5 block">
@@ -459,7 +541,37 @@ export function CourseShelf({
         </section>
       )}
 
-      <section aria-label="我的课程" className="mt-7">
+      <div
+        className="mt-5 flex rounded-[12px] bg-[var(--fill)] p-1"
+        role="group"
+        aria-label="课程页分区"
+      >
+        {COURSES_SEGMENTS.map((t) => (
+          <button
+            key={t.key}
+            type="button"
+            aria-pressed={segment === t.key}
+            aria-label={`课程页${t.label}区`}
+            onClick={() => onSegmentChange(t.key)}
+            className={`min-h-11 flex-1 rounded-[9px] px-2 py-1.5 text-[15px] font-medium ${
+              segment === t.key
+                ? "bg-[var(--segmented-selected)] font-semibold shadow-sm"
+                : "text-[var(--dim)]"
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {segment === "practice" && practiceArea}
+      {segment === "knowledge" && knowledgeArea}
+      {segment === "shelf" && (
+        <>
+      <p className="mt-4 text-[13px] text-[var(--dim)]">
+        当前 = 今日主课 · 在学 = 计入负荷 · 归档 = 隐藏
+      </p>
+      <section aria-label="我的课程" className="mt-4">
         <SectionTitle>我的课程</SectionTitle>
         {mine.length > 0 ? (
           <ul className="divide-y-[0.5px] divide-[var(--border)] rounded-[20px] bg-[var(--surface)]">
@@ -548,6 +660,9 @@ export function CourseShelf({
               {archived.map(listRow)}
             </ul>
           )}
+        </>
+      )}
+      {diagnosticEntry}
         </>
       )}
     </div>
@@ -835,36 +950,38 @@ export function CourseDetailView({
                   每日量 0 = 暂停
                 </span>
               </div>
-              <label className="block text-sm font-medium">
-                学习模式
-                <select
-                  value={course.mode}
-                  aria-label="学习模式"
-                  onChange={(e) =>
-                    update.mutate({
-                      courseId,
-                      mode: e.target.value as "sync" | "quota",
-                    })
-                  }
-                  className="mt-1 min-h-11 w-full rounded-[12px] bg-[var(--fill)] px-3 py-2.5 text-[16px] outline-none"
-                >
-                  <option value="quota">按每日量队列推进</option>
-                  <option value="sync">按单元同步推进</option>
-                </select>
-              </label>
-              <label className="block text-sm font-medium">
-                封面颜色
-                <select
-                  value={course.coverColor}
-                  aria-label="封面颜色"
-                  onChange={(e) => update.mutate({ courseId, coverColor: e.target.value })}
-                  className="mt-1 min-h-11 w-full rounded-[12px] bg-[var(--fill)] px-3 py-2.5 text-[16px] outline-none"
-                >
-                  {COLOR_OPTIONS.map((c) => (
-                    <option key={c} value={c}>{c}</option>
-                  ))}
-                </select>
-              </label>
+              <SheetPicker
+                label="学习模式"
+                value={course.mode}
+                options={[
+                  { value: "quota", label: "按每日量队列推进" },
+                  { value: "sync", label: "按单元同步推进" },
+                ]}
+                onPick={(v) =>
+                  update.mutate({
+                    courseId,
+                    mode: v as "sync" | "quota",
+                  })
+                }
+              />
+              <SheetPicker
+                label="封面颜色"
+                value={course.coverColor}
+                options={COLOR_OPTIONS.map((c) => ({
+                  value: c,
+                  label: COLOR_LABELS[c] ?? c,
+                }))}
+                onPick={(v) => update.mutate({ courseId, coverColor: v })}
+              />
+              <SheetPicker
+                label="封面图标"
+                value={course.coverIcon}
+                options={ICON_OPTIONS.map((c) => ({
+                  value: c,
+                  label: ICON_LABELS[c] ?? c,
+                }))}
+                onPick={(v) => update.mutate({ courseId, coverIcon: v })}
+              />
             </div>
             <div className="mt-3 flex flex-wrap gap-2">
               <button
@@ -1504,13 +1621,20 @@ export function CourseImportWizard({
                       {e.unitTitle && (
                         <p className="text-[13px] text-[var(--dim)]">{e.unitTitle}</p>
                       )}
-                      <label className="mt-2 block text-sm font-medium">
-                        处理方式
-                        <select
-                          aria-label={`${e.term} 的处理方式`}
+                      <div className="mt-2">
+                        <SheetPicker
+                          label="处理方式"
+                          ariaLabel={`${e.term} 的处理方式`}
                           value={choice.action}
-                          onChange={(ev) => {
-                            const action = ev.target.value as UnmatchedChoice["action"];
+                          options={[
+                            { value: "custom", label: "建为自定义词条" },
+                            { value: "skip", label: "跳过" },
+                            ...(e.candidates.length > 0
+                              ? [{ value: "match", label: "手动匹配基座候选" }]
+                              : []),
+                          ]}
+                          onPick={(v) => {
+                            const action = v as UnmatchedChoice["action"];
                             setChoices((prev) => ({
                               ...prev,
                               [e.index]: {
@@ -1522,36 +1646,27 @@ export function CourseImportWizard({
                               },
                             }));
                           }}
-                          className="mt-1 min-h-11 w-full rounded-[12px] bg-[var(--surface)] px-3 py-2.5 text-[16px] outline-none"
-                        >
-                          <option value="custom">建为自定义词条</option>
-                          <option value="skip">跳过</option>
-                          <option value="match" disabled={e.candidates.length === 0}>
-                            手动匹配基座候选{e.candidates.length === 0 ? "（无候选）" : ""}
-                          </option>
-                        </select>
-                      </label>
+                        />
+                      </div>
                       {choice.action === "match" && e.candidates.length > 0 && (
-                        <label className="mt-2 block text-sm font-medium">
-                          匹配到
-                          <select
-                            aria-label={`${e.term} 匹配到的基座词`}
+                        <div className="mt-2">
+                          <SheetPicker
+                            label="匹配到"
+                            ariaLabel={`${e.term} 匹配到的基座词`}
                             value={choice.matchId ?? String(e.candidates[0]?.id ?? "")}
-                            onChange={(ev) =>
+                            options={e.candidates.map((c) => ({
+                              value: String(c.id),
+                              label: `${c.word}（${c.cefr}）`,
+                              hint: c.meaningsZh,
+                            }))}
+                            onPick={(v) =>
                               setChoices((prev) => ({
                                 ...prev,
-                                [e.index]: { action: "match", matchId: ev.target.value },
+                                [e.index]: { action: "match", matchId: v },
                               }))
                             }
-                            className="mt-1 min-h-11 w-full rounded-[12px] bg-[var(--surface)] px-3 py-2.5 text-[16px] outline-none"
-                          >
-                            {e.candidates.map((c) => (
-                              <option key={c.id} value={c.id}>
-                                {c.word}（{c.cefr}）{c.meaningsZh}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
+                          />
+                        </div>
                       )}
                     </li>
                   );
@@ -1575,19 +1690,16 @@ export function CourseImportWizard({
                   className="mt-1 min-h-11 w-full rounded-[12px] bg-[var(--fill)] px-3 py-2.5 text-[16px] outline-none focus:ring-2 focus:ring-[var(--accent)]/40"
                 />
               </label>
-              <label className="block text-sm font-medium">
-                单元切分
-                <select
-                  value={unitMode}
-                  aria-label="单元切分"
-                  onChange={(e) => setUnitMode(e.target.value as typeof unitMode)}
-                  className="mt-1 min-h-11 w-full rounded-[12px] bg-[var(--fill)] px-3 py-2.5 text-[16px] outline-none"
-                >
-                  <option value="headings">按 # 标题分单元</option>
-                  <option value="everyN">每 N 条一单元</option>
-                  <option value="none">不分单元</option>
-                </select>
-              </label>
+              <SheetPicker
+                label="单元切分"
+                value={unitMode}
+                options={[
+                  { value: "headings", label: "按 # 标题分单元" },
+                  { value: "everyN", label: "每 N 条一单元" },
+                  { value: "none", label: "不分单元" },
+                ]}
+                onPick={(v) => setUnitMode(v as typeof unitMode)}
+              />
               {unitMode === "everyN" && (
                 <label className="block text-sm font-medium">
                   每单元条数
@@ -1600,44 +1712,33 @@ export function CourseImportWizard({
                   />
                 </label>
               )}
-              <label className="block text-sm font-medium">
-                学习模式
-                <select
-                  value={mode}
-                  aria-label="学习模式"
-                  onChange={(e) => setMode(e.target.value as typeof mode)}
-                  className="mt-1 min-h-11 w-full rounded-[12px] bg-[var(--fill)] px-3 py-2.5 text-[16px] outline-none"
-                >
-                  <option value="quota">按每日量队列推进</option>
-                  <option value="sync">按单元同步推进</option>
-                </select>
-              </label>
-              <label className="block text-sm font-medium">
-                封面颜色
-                <select
-                  value={coverColor}
-                  aria-label="封面颜色"
-                  onChange={(e) => setCoverColor(e.target.value)}
-                  className="mt-1 min-h-11 w-full rounded-[12px] bg-[var(--fill)] px-3 py-2.5 text-[16px] outline-none"
-                >
-                  {COLOR_OPTIONS.map((c) => (
-                    <option key={c} value={c}>{c}</option>
-                  ))}
-                </select>
-              </label>
-              <label className="block text-sm font-medium">
-                封面图标
-                <select
-                  value={coverIcon}
-                  aria-label="封面图标"
-                  onChange={(e) => setCoverIcon(e.target.value)}
-                  className="mt-1 min-h-11 w-full rounded-[12px] bg-[var(--fill)] px-3 py-2.5 text-[16px] outline-none"
-                >
-                  {ICON_OPTIONS.map((c) => (
-                    <option key={c} value={c}>{c}</option>
-                  ))}
-                </select>
-              </label>
+              <SheetPicker
+                label="学习模式"
+                value={mode}
+                options={[
+                  { value: "quota", label: "按每日量队列推进" },
+                  { value: "sync", label: "按单元同步推进" },
+                ]}
+                onPick={(v) => setMode(v as typeof mode)}
+              />
+              <SheetPicker
+                label="封面颜色"
+                value={coverColor}
+                options={COLOR_OPTIONS.map((c) => ({
+                  value: c,
+                  label: COLOR_LABELS[c] ?? c,
+                }))}
+                onPick={setCoverColor}
+              />
+              <SheetPicker
+                label="封面图标"
+                value={coverIcon}
+                options={ICON_OPTIONS.map((c) => ({
+                  value: c,
+                  label: ICON_LABELS[c] ?? c,
+                }))}
+                onPick={setCoverIcon}
+              />
               <label className="flex min-h-11 items-center gap-2.5 text-sm font-medium">
                 <input
                   type="checkbox"
